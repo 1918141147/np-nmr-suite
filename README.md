@@ -102,11 +102,19 @@ Copy-Item -Recurse -Force ".\np-nmr-suite\skills\local-nmr-bridge" "$env:USERPRO
 | **6. Spec-Guided SI 1D** | `Generate SI 1D peak-picked & integrated spectra (.mnova + _NMR.txt + 300 dpi PNG) using <spec.json>` |
 | **7. Environment Check** | `Run nmr doctor to verify my local environment` |
 
+### Recommended Model Strategy (Best Accuracy & Lowest Quota Cost)
+
+Because all 2D cleanup, Joint MILP HMBC routing, 5-layer RDKit validation, Kabsch 2D↔3D alignment, PyMOL 600-dpi rendering, and Excel/Word/PPTX export are executed by **deterministic local Python algorithms**, you only need a top-tier reasoning model for the chemistry-intensive step:
+
+| Stage | Task | Recommended Model & Thinking Effort | Why |
+| :--- | :--- | :--- | :--- |
+| **Stage 1 (Elucidation → JSON)** | 2D NMR structure elucidation **or** converting legacy text/notes into a validated `<id>_spec.json` | **Gemini Neon 4** or **GPT-6.3 Astra** at **Maximum / Highest Thinking** (`XHigh`) | Guarantees accurate multi-ring topology reasoning, chiral stereochemistry, full `hmbc_all` extraction, and 0-error `atom_map_to_label` mapping passing the 5-layer `validate` gate. |
+| **Stage 2 (Publication Curation)** | Generating the full 8-deliverable suite, switching `JACS` / `JNP` styles, locking hand-redrawn `.cdxml`, or exporting SI 1D from a validated `spec.json` | **Any lowest-cost / fastest model** (e.g., Flash / Hydrogen / Mini tiers) | Downstream outputs are 100% deterministic Python/MILP/PyMOL — economical models produce **pixel-identical publication figures and tables** at a fraction of the quota cost. |
+
 ### Already Elucidated Without `spec.json`? (Legacy Handoff)
 
-- **If your old elucidation chat is still open**: Ask the agent in that chat to run `inspect-smiles`, export `<id>_spec.json` conforming to `schema_v1.json` (preserving all clean HMBCs in `hmbc_all`), and pass `validate` (`ok=True`). Then open a clean chat (even with a cheaper model) to generate the full publication package.
-- **If you only have old notes / tables / `.cdxml` / PNG**: Put them in one folder and ask the agent to run `inspect-smiles` (for PNG-only inputs, pasting SMILES via ChemDraw `Copy As SMILES` takes 5 seconds and guarantees zero chirality error), pass the 5-layer `validate` gate, and run the full pipeline.
-- **Model tip**: Use a strong or reasoning model for *de novo* elucidation or first-time legacy text-to-JSON conversion; once a validated `spec.json` is on disk, any fast/economical model produces pixel-identical publication outputs.
+- **If your old elucidation chat is still open**: Ask the agent in that chat to run `inspect-smiles`, export `<id>_spec.json` conforming to `schema_v1.json` (preserving all clean HMBCs in `hmbc_all`), and pass `validate` (`ok=True`). Then open a clean chat (using your most economical model) to generate the full publication package.
+- **If you only have old notes / tables / `.cdxml` / PNG**: Put them in one folder and ask the agent (Stage 1 model) to run `inspect-smiles` (for PNG-only inputs, pasting SMILES via ChemDraw `Copy As SMILES` takes 5 seconds and guarantees zero chirality error), pass the 5-layer `validate` gate, and run the full pipeline.
 
 ---
 

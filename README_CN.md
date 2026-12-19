@@ -83,18 +83,25 @@ Copy-Item -Recurse -Force ".\np-nmr-suite\skills\local-nmr-bridge" "$env:USERPRO
 | **6. SI 1D 标峰积分** | `用这个 spec.json 出 SI 1D 谱和图`（谷值拆分 ¹H 积分、输出新版 `*_SI1D_v1.mnova` + 纯 1D `_NMR.txt` + 300 dpi PNG） |
 | **7. 一键环境体检** | `运行 nmr doctor 检查一下本机环境` |
 
+### 推荐模型分工策略（精度拉满 · 极致省额度）
+
+由于 2D 规整、联合 MILP 最少交叉排布、5 层 RDKit 化学校验、Kabsch 2D↔3D 对齐、PyMOL 600 dpi 光追及 Word/Excel/PPTX 导出 **100% 由本地确定性 Python 算法完成**，无需全程烧顶级模型额度，强烈推荐两段式接力：
+
+| 阶段 | 任务内容 | 推荐模型与思考深度 | 原因 |
+| :--- | :--- | :--- | :--- |
+| **阶段 1（解谱 / 出 JSON）** | 2D 核磁从零解谱，或将旧文字/笔记首次整理为单源 `<id>_spec.json` | **Gemini Neon 4** 或 **GPT-6.3 Astra**（开启**最高思考深度** / `XHigh`） | 确保复杂多环拓扑推理、手性判断、全量 `hmbc_all` 提取与 `atom_map_to_label` 零错位，一次通过 5 层 `validate` 硬门禁。 |
+| **阶段 2（发文级出图与制表）** | 基于已校验的 `spec.json` 一键出全套 8 件套、切换 `JACS风`/`JNP风`、锁手绘 `.cdxml` 或出 SI 1D | **任意最省额度 / 最快的轻量模型**（如 Flash / Hydrogen / Mini 档） | 下游绘图与制表全由确定性脚本接管，省额度模型跑出的图和文字与顶级模型 **像素级 100% 一致**。 |
+
 ---
 
 ## 三、以前已经解完谱、但没有 `spec.json` 怎么无缝衔接？
 
 - **情况 A（推荐：原解谱窗口还在）**：回到原窗口发一句：
   > `请先运行 inspect-smiles 核对原子拓扑，再按 nmr-pub-curator 的 schema_v1.json 补导出一份 <化合物名>_spec.json（保留全部干净 HMBC 至 hmbc_all，缺失常数留空），并通过 5 层 validate 校验到 ok=True。`
-  拿到校验通过的 `spec.json` 后，新开干净对话（可换省额度模型）说 `发文级别整理：<spec.json>` 即可一键出全套。
-- **情况 B（只有旧报告/表格/结构图）**：把旧文件放进同一个文件夹，发一句：
+  拿到校验通过的 `spec.json` 后，新开干净对话（切换最省额度轻量模型）说 `发文级别整理：<spec.json>` 即可一键出全套。
+- **情况 B（只有旧报告/表格/结构图）**：把旧文件放进同一个文件夹，发一句（建议用阶段 1 强模型）：
   > `我之前已经解完谱了（没有 spec.json），请读取这个文件夹里的旧报告和结构文件，先用 inspect-smiles 提取精确原子编号，构建并通过 5 层 validate 校验生成 spec.json，再按默认 JACS 风整理发文全套：<文件夹路径>`
-- **小贴士**：
-  - 若手里只有 PNG 结构图（无 SMILES 也无 `.cdxml`），推荐在 ChemDraw 选中结构按 `Ctrl+Alt+C`（`Copy As SMILES`）贴给 AI（5 秒零手性误差）；否则 AI 识别后会强制先出 `2D_Draft` 供你核对手性。
-  - **最省额度分工**：解谱与首次从旧文字建 `spec.json` 建议用强模型或思考模型；拿到 `ok=True` 的 `spec.json` 后，出全套图、改风格或锁手绘结构可随意切换便宜/快模型，出图质量 100% 相同。
+- **小贴士（仅 PNG 截图时）**：若手里只有 PNG 结构图（无 SMILES 也无 `.cdxml`），推荐在 ChemDraw 选中结构按 `Ctrl+Alt+C`（`Copy As SMILES`）贴给 AI（5 秒零手性误差）；否则 AI 识别后会强制先出 `2D_Draft` 供你核对手性。
 
 ---
 

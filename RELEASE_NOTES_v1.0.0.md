@@ -16,6 +16,8 @@
   - `inspect-smiles` (`--smiles` / `--cdxml` / `--mol`) for error-free atom-index mapping + strict **5-layer deterministic RDKit `validate` gate** (0 LLM tokens).
   - Layer-0 direct cached-venv PyMOL 600-dpi launcher + pure-Python 3D fallback + `--fast-3d` mode + built-in `doctor` health checks.
 
+- **Recommended Model Strategy**: Use **Gemini Neon 4** or **GPT-6.3 Astra** at **Maximum Thinking (`XHigh`)** for 2D elucidation and generating the validated `<id>_spec.json`; once `spec.json` passes `validate`, switch to **any lowest-cost / fastest model** for all downstream figure/table generation (100% deterministic Python/MILP/PyMOL outputs).
+
 ### Quick Start
 1. Download **`np-nmr-suite-v1.0.0.zip`** from Assets below and extract it.
 2. **Windows**: Double-click `一键安装插件.bat` (installs to Antigravity, sets up `uv`, runs `doctor` + Menthol MILP test + PyMOL pre-warming).
@@ -32,6 +34,8 @@
 - **双引擎解谱 + SI 1D 处理（`local-nmr-bridge`）**：同时支持 MestReNova `.mnova`（可穿透 0 存盘 2D 峰表直读实矩阵，原文件严格只读）与纯 Python Bruker 原始目录（含 NUS-IST 与相敏 NOESY，无需安装 Mnova）；内置归属指导型谷值拆分 ¹H 积分、去杂峰灰线、导出纯 1D `_NMR.txt` 与 300 dpi 高清图。
 - **联合 MILP 最少交叉制图 + 一键发表级 8 件套（`nmr-pub-curator`）**：从全量实测 HMBC 自动求得 100% 锁定结构且最少交叉的全局最优排布；支持 `draft-2d` → ChemDraw 重画 → `--user-cdxml` 零漂移锁结构（可选 `--preserve-user-style` 原位保真画风）与 Kabsch 2D↔3D PyMOL 600 dpi 对齐；一键交付纯手性 `.cdxml`、COSY/HMBC `.cdxml`、600 dpi 合图、可编辑 `.pptx`、离线 3D HTML 工作台、Excel 审计表与 **`JACS风` / `JNP风`** Word 初稿，并内置已知化合物三线对比表精简模式。
 - **旧解谱无痛衔接 & 防假图双保险**：新增 `inspect-smiles`（支持 `--smiles` / `--cdxml` / `--mol` 提取精确手性与拓扑表）+ 严格 5 层 RDKit `validate` 化学逻辑硬门禁（0 Token，拦截碳号串位、COSY/HMBC 键距异常及 NOESY α/β 冲突）；Layer 0 直调本地缓存 PyMOL 彻底避免宿主 `uv` 版本冲突导致的 3D 降级。
+
+- **推荐模型分工**：2D 解谱与首次生成 `spec.json` 推荐使用 **Gemini Neon 4** 或 **GPT-6.3 Astra**（开启**最高思考深度** / `XHigh`）；拿到通过 5 层校验的 `spec.json` 后，后续出全套图、换风格与制表切换**任意最省额度轻量模型**即可（全由本地确定性脚本完成，画质 100% 一致）。
 
 ### 快速安装
 1. 下载下方附件 **`np-nmr-suite-v1.0.0.zip`** 并完整解压；
