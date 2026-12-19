@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "NP NMR Suite: End-to-End Natural Product 1D/2D NMR Elucidation & Joint-MILP Publication Curation Suite"
+message: "If you use NP NMR Suite (including its Joint MILP minimal-crossing HMBC layout engine or publication curation workflow) in your research or manuscript figures, please cite this repository."
+type: software
+authors:
+  - alias: "1918141147"
+repository-code: "https://github.com/1918141147/np-nmr-suite"
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-20"
+keywords:
+  - natural products
+  - NMR spectroscopy
+  - 2D NMR
+  - HMBC
+  - NOESY
+  - MILP
+  - ChemDraw
+  - CDXML
+  - PyMOL
+  - agent skills

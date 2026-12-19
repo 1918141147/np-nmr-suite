@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NP NMR Publication Kit Multi-Compound / Known-Compound Series Table Spec v1",
+  "description": "Lightweight schema for JNP-style multi-compound 13C and 1H comparison tables (e.g. Table 2. 13C NMR Data for Compounds 1-8). Alternatively, pass multiple existing single-compound *_spec.json files via --specs.",
+  "type": "object",
+  "required": ["series_id", "compounds"],
+  "properties": {
+    "series_id": { "type": "string", "description": "File stem identifier, e.g. 'Compounds_1-8' or 'Menthol_Series'" },
+    "title_13c": { "type": "string", "description": "Optional custom 13C table caption; auto-generated as 'Table 2. 13C NMR Data for Compounds <range> (δ in ppm) in <solvent>' if omitted" },
+    "title_1h": { "type": "string", "description": "Optional custom 1H table caption; auto-generated as 'Table 1. 1H NMR Data for Compounds <range> (δ in ppm, J in Hz) in <solvent>' if omitted" },
+    "solvent": { "type": "string", "description": "Shared NMR solvent if uniform across all compounds, e.g. 'DMSO-d6', 'CDCl3', 'CD3OD'" },
+    "positions": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional explicit master row order (e.g. ['1','2',...,'25','1\\'','2\\'',...,'9\\'','19-OCH3']). If omitted, auto-unioned from compounds in canonical position order."
+    },
+    "footnotes_13c": {
+      "type": "object",
+      "description": "Optional explicit footnote map for 13C table, e.g. {'a': '125 MHz for 13C NMR.', 'b': '175 MHz for 13C NMR.', 'c': 'Detected by HMBC correlations.'}. Frequency footnotes are auto-generated if omitted."
+    },
+    "footnotes_1h": {
+      "type": "object",
+      "description": "Optional explicit footnote map for 1H table. Frequency footnotes are auto-generated if omitted."
+    },
+    "compounds": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["compound_id", "rows"],
+        "properties": {
+          "compound_id": { "type": "string", "description": "Short bold column label, e.g. '1', '2', '3'" },
+          "solvent": { "type": "string", "description": "Override solvent if this compound was measured in a different solvent" },
+          "freq_c_mhz": { "type": "integer", "description": "13C frequency in MHz, e.g. 125, 150, 175" },
+          "freq_h_mhz": { "type": "integer", "description": "1H frequency in MHz, e.g. 500, 600, 700" },
+          "header_footnote_13c": { "type": "string", "description": "Optional explicit superscript letter for 13C column header (auto-assigned by freq/solvent if omitted)" },
+          "header_footnote_1h": { "type": "string", "description": "Optional explicit superscript letter for 1H column header" },
+          "footnotes": { "type": "object", "description": "Per-compound footnote text map (auto-merged when reading *_spec.json files)" },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["pos"],
+              "properties": {
+                "pos": { "type": "string", "description": "Position label, e.g. '1', '1\\'', '19-OCH3'" },
+                "dC": { "type": ["number", "null"] },
+                "ctype": { "type": ["string", "null"], "enum": ["C", "CH", "CH2", "CH3", null] },
+                "dH": { "type": ["string", "null"] },
+                "c_footnote": { "type": ["string", "null"], "description": "Cell-level 13C footnote letter or note key, e.g. 'c'" },
+                "h_footnote": { "type": ["string", "null"], "description": "Cell-level 1H footnote letter or note key" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
