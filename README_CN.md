@@ -121,6 +121,13 @@ np-nmr-suite/
 
 ---
 
+## 配套纯算法复现仓库（`nmr-cegar`）
+
+如需用于论文评审与严格 CASE（LSD 3.5.3）同分异构体完备性验证的独立确定性算法包、21 个已发表天然产物基准数据集及 JNP 论文一键复现脚本（MIT 协议），请参阅配套仓库：
+- **[`nmr-cegar`](https://github.com/1918141147/nmr-cegar)** —— 联合 MILP 最少交叉布图与双向 LSD-CEGAR 光谱等价性认证引擎（完成全表枚举的 18/18 分子 100% 精确等价，原生 `.cdxml` 零漂移 `0.0000 pt`）。
+
+---
+
 ## 开源协议与引用
 
 本项目基于 [MIT License](LICENSE) 开源。若本套件辅助了你的结构解析或论文作图，欢迎按 [CITATION.cff](CITATION.cff) 引用本仓库。

@@ -142,6 +142,13 @@ np-nmr-suite/
 
 ---
 
+## Companion Repository (Standalone CASE-Certified Solver)
+
+For the standalone, deterministic **Bidirectional LSD-CEGAR** spectroscopic certification engine, 21-molecule published natural-product benchmark corpus, and reproducible *Journal of Natural Products* scripts (MIT License), see our companion repository:
+- **[`nmr-cegar`](https://github.com/1918141147/nmr-cegar)** — couples Joint MILP layout synthesis with LSD 3.5.3 isomer enumeration (`18/18 = 100.0%` exact equivalence across all completed full-table enumerations, `0.0000 pt` native `.cdxml` drift).
+
+---
+
 ## Citation & License
 
 Released under the [MIT License](LICENSE). If **NP NMR Suite** assists your structure elucidation or manuscript figures, please cite this repository using [CITATION.cff](CITATION.cff).
