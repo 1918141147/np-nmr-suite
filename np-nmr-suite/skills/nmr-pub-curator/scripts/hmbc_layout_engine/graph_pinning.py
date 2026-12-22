@@ -480,15 +480,3 @@ def audit_subset_pinning(pm: PinningModel, subset: List[Tuple[str, str]]) -> dic
         "mutual_pairs_used": mutual_pairs,
     }
 
-
-if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) < 3:
-        print("Usage: python -m hmbc_layout_engine.graph_pinning <spec.json> <structure.cdxml>")
-        raise SystemExit(2)
-    md = load_molecule(Path(sys.argv[1]), Path(sys.argv[2]))
-    pm = build_pinning_model(md)
-    sol_strict = solve_pure_pinning(pm, strict=True)
-    aud_strict = audit_subset_pinning(pm, sol_strict["selected"])
-    print(f"Strict Min ({sol_strict['n_edges']} edges): bonds={aud_strict['bonds_covered']}/{aud_strict['bonds_total']}, isomers={aud_strict['isomers_falsified']}/{aud_strict['isomers_total']}")

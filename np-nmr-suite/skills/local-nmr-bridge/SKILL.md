@@ -13,7 +13,7 @@ description: >-
   skill `nmr-pub-curator`.
 ---
 
-# Local Dual-Engine NMR Bridge (`v1.0.0` — Zero-Python `uv run` Edition)
+# Local Dual-Engine NMR Bridge (`v1.1.0` — Zero-Python `uv run` Edition)
 
 Let `<skill_dir>` denote the directory containing this `SKILL.md`.
 - Entry script: `<skill_dir>/scripts/nmr_bridge.py` (PEP 0723 self-contained; run with **`uv run`** — no system Python or manual `pip install` needed!).
@@ -75,24 +75,27 @@ uv run "<skill_dir>/scripts/nmr_bridge.py" zoom "<source>" --type HMBC --h-range
 uv run "<skill_dir>/scripts/nmr_bridge.py" predict --smiles "<SMILES>"
 ```
 
-### 5. Publication-Clean SI 1D ¹H/¹³C Peak Picking, Spec-Guided ¹H Integration, `_NMR.txt` & 300 dpi PNG (`analyze-1d`)
-Generates clean SI-ready 1D spectra (**raw top-left title hidden**, **1D right-side Y-axis hidden**, ¹H 2 dp / ¹³C 1 dp, **all 3 multiplet J-box/curve/label flags OFF**, **grey `Impurity`/`CS_Ref`/`Artifact` ticks removed by default**, ¹³C compound peaks scaled to ~3/4 plot height excluding solvent, GSD shoulder artifacts deduplicated, unclipped ppm borders), exports clean 3-line **`<stem>_NMR.txt`** (title + ¹H + ¹³C only) + **300 dpi cropped PNGs** (via vector PDF + PyMuPDF), and saves a **brand-new versioned `.mnova` copy** (`*_SI1D_v1.mnova`, `v2`...) — **never overwrites source `.mnova`**.
+### 5. Publication-Clean SI 1D ¹H/¹³C + Clean 2D Bundle (`analyze-1d`)
+Generates SI-ready 1D+2D spectra (**raw top-left titles hidden on 1D & 2D**, **1D right-side Y-axis hidden while keeping 2D F1 ppm axis**, ¹H 2 dp / ¹³C 1 dp, **all 3 multiplet J-box/curve/label flags OFF**, **grey `Impurity`/`CS_Ref`/`Artifact` ticks removed by default**, compact symmetric 1D zoom + **2D F2/F1 axes auto-matched to the compound's 1D ¹H/¹³C ranges without any 2D peak/integral clutter**, ¹³C compound peaks scaled to ~3/4 plot height excluding solvent), exports clean 3-line 1D **`*_NMR.txt`** (or `<id>_NMR_v1.txt` when `--file-tag NMR`) + **300 dpi whitespace-trimmed PNGs for ALL 1D & 2D pages** (via vector PDF + PyMuPDF), and saves a **brand-new versioned `.mnova` copy** (combining 1D + 2D even from Bruker folders!) — **never overwrites source `.mnova`**. Automatically invoked by `nmr-pub-curator run-all` into `<OUT_DIR>/NMR/` when `nmr_source_path` and Mnova are present.
 
 ```powershell
-# RECOMMENDED (Post-elucidation spec-guided SI 1D): auto-reads nmr_source_path from <id>_spec.json,
-# splits adjacent CH3/CH2/CH at real 1D valleys, avoids H2O/grease/solvent, normalizes on downfield anchors,
-# and outputs *_SI1D_v1.mnova + clean 1D *_NMR.txt + 300 dpi PNGs:
-uv run "<skill_dir>/scripts/nmr_bridge.py" analyze-1d --spec "<id>_spec.json" --out-dir "<project>/发文级数据整理/<id>_SI1D" --png --dpi 300
+# RECOMMENDED (Post-elucidation spec-guided SI 1D+2D): auto-reads nmr_source_path from <id>_spec.json,
+# splits adjacent CH3/CH2/CH at real 1D valleys, frames 2D pages to match 1D ranges (0 2D peak clutter),
+# and outputs *_NMR_v1.mnova + clean 1D *_NMR_v1.txt + 300 dpi 1D/2D PNGs:
+uv run "<skill_dir>/scripts/nmr_bridge.py" analyze-1d --spec "<id>_spec.json" --out-dir "<project>/发文级数据整理/<id>/NMR" --file-tag NMR --png --dpi 300
 
 # Standalone raw Bruker sample folder or .mnova (without spec.json):
-uv run "<skill_dir>/scripts/nmr_bridge.py" analyze-1d "<bruker_dir_or_mnova>" --out-dir "<project>/发文级数据整理/<id>_SI1D" --ref-ppm 5.99 --ref-h 1 --png --dpi 300
+uv run "<skill_dir>/scripts/nmr_bridge.py" analyze-1d "<bruker_dir_or_mnova>" --out-dir "<project>/发文级数据整理/<id>/NMR" --ref-ppm 5.99 --ref-h 1 --png --dpi 300
 ```
 
-Key options & guardrails for `analyze-1d`:
-- **Spec-guided mode (`--spec <id>_spec.json` or `series_spec.json --compound-id <id>`)**: ALWAYS prefer this mode once preliminary elucidation is done! Places ¹H brackets strictly at assigned compound positions (skipping unassigned H₂O/grease/solvent), splits adjacent `CH3`/`CH2`/`CH` whenever a real 1D valley exists (`valleyRatio <= 0.28`) while merging genuine pile-ups, normalizes via robust median over isolated downfield (`>= 2.6 ppm`) anchors, and returns quantitative `Exp_H vs Meas_H` + ¹³C coverage audit in stdout JSON while keeping `*_NMR.txt` strictly clean 1D ¹H & ¹³C text only.
+Key options & guardrails for `analyze-1d` (`bridge v1.7.6`):
+- **Spec-guided mode (`--spec <id>_spec.json` or `series_spec.json --compound-id <id>`)**: ALWAYS prefer this mode once preliminary elucidation is done!
+  - **¹H**: rigid first-order multiplet cores (`d`/`t`/`q`/`dd` never sliced in half), broad exchangeable `OH`/`NH` (`br s`) anti-bridging, aliphatic grease (`1.255`/`0.880`) & water-side tight guards, auto-skip of giant water-buried brackets (`skipped_water_buried`), downfield `9–15 ppm` NH/OH/CHO anti-clipping (essential for DMSO-d₆), optional exact `integral_overrides_1h` in `spec.json`, and Style-1 peak filtering (keeps only real split multiplet lines strictly inside active compound brackets).
+  - **¹³C**: automatic `Metabonomics` auto-phasing on raw Bruker `fid` imports (fixes inverted Bruker `Imported` PH1 on wide-sweep DMSO/CDCl₃ ¹³C), flat `Whittaker` baseline keeping authentic native line texture & classic `68%` peak height, 1-to-1 spec carbon claiming (auto-collapses symmetric equivalent carbons, preserves resolved `0.02 ppm` non-equivalent doublets, drops all extra impurity peaks, never fabricates missing peaks), and single center solvent peak label (e.g. `77.2 CDCl3` / `39.5 DMSO` / `49.0 MeOD`).
+  - **Smart referencing & 2D cleanup**: auto-removes DEPT-only pages AND redundant stacked `13C+DEPT` comparison pages by default (`--include-dept` to keep); skips re-referencing if solvent or TMS is already calibrated (unless `--spec` proves unreferenced Bruker shift) and avoids duplicating Mnova's manual solvent reference label; applies `Whittaker` baseline only to phase-sensitive 2D (`HSQC`/`NOESY`/`ROESY`/`TOCSY`, never magnitude `COSY`/`HMBC`) and `Regions2D` auto-phase on raw Bruker HSQC.
 - **Standalone normalization (no `--spec`)**: pass `--ref-ppm <δ> --ref-h <N>` (anchoring an isolated 1H signal) or `--total-h <N>` from molecular formula.
-- **Preservation by default**: on `.mnova` inputs with existing manual peaks/integrals, `analyze-1d` preserves them unless `--force` is passed (or when `--spec` detects incomplete ad-hoc 1H peaks `<50%` of spec protons, in which case full SI 1H peaks are picked on the NEW copy only; 2D pages stay untouched).
-- **Optional flags**: `--pdf` (keep multi-page vector PDF alongside 300 dpi PNGs), `--dpi 300` (240/300/600), `--no-txt`, `--min-rel-peak 0.015`, `--keep-impurities`, `--include-dept`, `--show-title`, `--show-yaxis`, `--range-1h`, `--range-13c`, `--no-save-mnova`.
+- **Preservation by default**: on `.mnova` inputs with existing manual peaks/integrals, `analyze-1d` preserves them unless `--force` is passed (or when `--spec` detects incomplete ad-hoc 1H peaks `<50%` of spec protons, in which case full SI 1H peaks are picked on the NEW copy only; 2D pages receive clean SI title-hiding & 1D-matched framing only, with zero 2D peak picking or integration).
+- **Optional flags**: `--pdf` (keep multi-page vector PDF alongside 300 dpi PNGs), `--dpi 300` (240/300/600), `--no-2d` (1D only), `--file-tag NMR`, `--no-txt`, `--min-rel-peak 0.015`, `--keep-impurities`, `--include-dept`, `--show-title`, `--show-yaxis`, `--range-1h`, `--range-13c`, `--no-save-mnova`.
 - **Default SI delivery folder**: save under `<active_project>/发文级数据整理/` (or user-specified SI folder), visually spot-check the 300 dpi PNG(s) with `read_file`, and verify source `.mnova` size/mtime are unchanged.
 
 ## Scientific & Integrity Guardrails
@@ -105,7 +108,7 @@ Whenever a 2D NMR structure elucidation reaches a **complete, confirmed structur
    - Always include `"nmr_source_path"` pointing to the source `.mnova` or Bruker directory.
    - If a `.cif` or verified MMFF94/DFT 3D `.sdf`/`.xyz` conformer was used, record it in `"structure_3d_path"`.
    - Include 2–4 publication-ready English `"elucidation_paragraphs"` (planar topology + key HMBC/COSY + relative stereochemistry NOESY/J-coupling).
-   - **Preserve ALL clean observed HMBC correlations in `rows[*].hmbc_all`** (do **NOT** pre-prune upstream to 12–18 arrows!): `nmr-pub-curator v1.0.0` runs the Joint MILP engine over the full `rows[*].hmbc_all` pool to mathematically guarantee 100% structural/anti-isomer pinning while minimizing crossings. Put core diagnostic HMBCs in `"fig1a_hmbc"` only as reference/fallback for `fixed_manual` mode.
+   - **Preserve ALL clean observed HMBC correlations in `rows[*].hmbc_all`** (do **NOT** pre-prune upstream to 12–18 arrows!): `nmr-pub-curator v1.1.0` runs Bidirectional LSD-CEGAR + Joint MILP over the full `rows[*].hmbc_all` pool to mathematically guarantee 100% structural/anti-isomer pinning while minimizing crossings. Put core diagnostic HMBCs in `"fig1a_hmbc"` only as reference/fallback for `fixed_manual` mode.
 2. **Immediately run deterministic self-validation** using a temp `--out-dir` (so no extra `_build` clutter is created in the project folder):
    ```powershell
    uv run "<skill_dir>/../nmr-pub-curator/scripts/nmr_pub_cli.py" validate --spec "<id>_spec.json" --out-dir "$env:TEMP\antigravity_nmr_cache\validate"

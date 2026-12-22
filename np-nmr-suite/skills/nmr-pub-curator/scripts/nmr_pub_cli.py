@@ -13,7 +13,7 @@
 #     "lxml>=4.9,<6",
 # ]
 # ///
-"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.0.0).
+"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.1.0).
 
 Subcommands:
     doctor          Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health
@@ -69,15 +69,19 @@ try:
         build_scene_geometry,
         export_overlay_cdxml,
         export_styled_cdxml,
+        find_lsd_binaries,
         load_cdxml_2d as milp_load_cdxml_2d,
         load_molecule as milp_load_molecule,
         make_dual_configs,
         solve_joint_milp,
+        solve_joint_milp_cegar,
         solve_pure_pinning,
     )
     HAS_HMBC_MILP_ENGINE = True
+    HAS_LSD_CEGAR_ENGINE = True
 except Exception as _milp_imp_err:
     HAS_HMBC_MILP_ENGINE = False
+    HAS_LSD_CEGAR_ENGINE = False
     _HMBC_MILP_IMPORT_ERR = str(_milp_imp_err)
 
 SKILL_DIR = SCRIPT_DIR.parent
@@ -1502,6 +1506,7 @@ def cmd_build_fig1a(
     preserve_user_style: bool | None = None,
     allow_h_nudge: bool = False,
     legacy_fig1a: bool = False,
+    cegar: str = "auto",
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     bd = bdir(out_dir)
@@ -1559,6 +1564,34 @@ def cmd_build_fig1a(
 
         if md.raw_hmbc:
             pm = build_pinning_model(md)
+            cegar_mode = str(cegar or spec.get("cegar_mode") or "auto").lower()
+            lsd_exe, _ = find_lsd_binaries() if HAS_LSD_CEGAR_ENGINE else (None, None)
+            use_cegar = False
+            if eff_mode != "fixed_manual" and cegar_mode != "off" and HAS_LSD_CEGAR_ENGINE:
+                if lsd_exe:
+                    use_cegar = True
+                elif cegar_mode == "on":
+                    raise SystemExit(
+                        "ERROR [--cegar on]: Official LSD 3.5.3 binary ('lsd'/'lsd.exe') not found.\n"
+                        "  Install LSD 3.5.3 (https://eos.univ-reims.fr/LSD/) and set LSD_BIN_DIR or add to PATH,\n"
+                        "  or re-run with --cegar auto / --no-cegar to use Local Joint MILP."
+                    )
+                else:
+                    print(
+                        "[build-fig1a] NOTE: LSD 3.5.3 not found (install LSD 3.5.3 & set LSD_BIN_DIR to unlock "
+                        "global CASE certification); gracefully falling back to Local Joint MILP."
+                    )
+
+            uncov_bonds_fmt = sorted(
+                "-".join(sorted(list(b))) for b in getattr(pm, "uncoverable_internal_bonds", set())
+            )
+            cegar_summary = {
+                "enabled": False,
+                "mode_requested": cegar_mode,
+                "lsd_exe": str(lsd_exe) if lsd_exe else None,
+                "uncoverable_bonds": uncov_bonds_fmt,
+            }
+
             if eff_mode == "fixed_manual" and md.baseline_hmbc:
                 # Ensure all user-specified baseline edges exist in candidate list
                 fixed_valid = [e for e in md.baseline_hmbc if e in md.raw_hmbc_meta]
@@ -1575,6 +1608,40 @@ def cmd_build_fig1a(
                 )
                 _, cfg_use = make_dual_configs(n_min_strict=len(fixed_valid), delta_n=0)
                 cfg_use.fixed_edges = fixed_valid
+                sol = solve_joint_milp(pm, sg, cfg_use, verbose=False)
+                engine_tag = "JointMILP-v1.1(fixed_manual)"
+            elif use_cegar:
+                sg = build_scene_geometry(
+                    md, pm.candidate_edges,
+                    allow_explicit_h_adjust=(allow_h_nudge and not eff_lock),
+                    max_curve_cands=14, max_label_cands=8,
+                    show_ring_labels=(bool(pa.get("show_ring_labels", True)) and not (eff_preserve and bool(src_cdx))),
+                )
+                cegar_res = solve_joint_milp_cegar(
+                    pm,
+                    sg,
+                    mode=("sol1_compact" if eff_mode == "auto_compact" else "sol2_aesthetic"),
+                    regime="L2_hetero_silent_fixed",
+                    delta_n=4,
+                    max_rounds=6,
+                    warm_start_pure_cegar=True,
+                    verbose=False,
+                )
+                sol = cegar_res.solution
+                cegar_summary.update({
+                    "enabled": True,
+                    "certified_equivalent": bool(cegar_res.certified_equivalent),
+                    "lsd_full_isomers": int(cegar_res.lsd_full.n_solutions),
+                    "lsd_full_capped": bool(cegar_res.lsd_full.capped),
+                    "lsd_full_timed_out": bool(cegar_res.lsd_full.timed_out),
+                    "lsd_final_isomers": int(cegar_res.lsd_final.n_solutions),
+                    "lsd_final_capped": bool(cegar_res.lsd_final.capped),
+                    "n_rounds": int(cegar_res.n_rounds),
+                    "total_cegar_cuts": int(cegar_res.total_cegar_cuts),
+                    "total_wall_s": float(cegar_res.total_wall_s),
+                    "skipped_reason": str(cegar_res.skipped_reason or ""),
+                })
+                engine_tag = "LSD-CEGAR-v1.1"
             else:
                 pin_strict = solve_pure_pinning(pm, strict=True)
                 sg = build_scene_geometry(
@@ -1585,29 +1652,31 @@ def cmd_build_fig1a(
                 )
                 cfg1, cfg2 = make_dual_configs(n_min_strict=pin_strict["n_edges"], delta_n=4)
                 cfg_use = cfg1 if eff_mode == "auto_compact" else cfg2
-
-            sol = solve_joint_milp(pm, sg, cfg_use, verbose=False)
+                sol = solve_joint_milp(pm, sg, cfg_use, verbose=False)
+                engine_tag = "JointMILP-v1.1"
 
             if eff_preserve and src_cdx and os.path.isfile(src_cdx):
                 export_overlay_cdxml(cdx_in, sg, sol, cdxml_out, pa=pa, highlight_cosy=True, add_carbon_labels=True)
             else:
                 export_styled_cdxml(sg, sol, cdxml_out, pa=pa, display_cid=str(cid))
 
-            # Single-source sync: propagate MILP-resolved key HMBC edges back to in-memory spec for Excel/Word!
+            # Single-source sync: propagate MILP/CEGAR-resolved key HMBC edges & audit back to in-memory spec for Excel/Word!
             spec["fig1a_hmbc"] = [list(e) for e in sol.selected_edges]
+            spec["_cegar_audit"] = cegar_summary
             audit_payload = {
-                "engine": "JointMILP-v1.0",
+                "engine": engine_tag,
                 "mode": eff_mode,
                 "style": style_name,
                 "lock_structure": eff_lock,
                 "preserve_user_style": eff_preserve,
                 "match_audit": md.match_audit,
                 "pinning": sol.pinning_audit,
+                "cegar": cegar_summary,
                 "geom": sol.geom_metrics,
                 "explicit_h_moved": sol.explicit_h_moved,
                 "selected_edges": [list(e) for e in sol.selected_edges],
                 "physical_takeoffs": sorted(f"{c.start_anchor_lbl}->C-{c.edge[1]}" for c in sol.curves),
-                "solve_time_s": sol.solve_time_s,
+                "solve_time_s": cegar_summary.get("total_wall_s", sol.solve_time_s),
             }
             (bd / f"Fig1A_{sid}_milp_audit.json").write_text(
                 json.dumps(audit_payload, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -1621,11 +1690,21 @@ def cmd_build_fig1a(
                 fig.savefig(bd / f"Fig1A_{sid}.{ext}", format=ext, dpi=600, bbox_inches="tight", pad_inches=0.04, facecolor="white")
             plt.close(fig)
             gm, pm_a = sol.geom_metrics, sol.pinning_audit
+            cegar_str = ""
+            if cegar_summary.get("enabled"):
+                cegar_str = (
+                    f" | LSD={cegar_summary['lsd_final_isomers']}/{cegar_summary['lsd_full_isomers']} "
+                    f"(cert={cegar_summary['certified_equivalent']}, r={cegar_summary['n_rounds']}, "
+                    f"cuts=+{cegar_summary['total_cegar_cuts']})"
+                )
+                if uncov_bonds_fmt:
+                    cegar_str += f" | BlindBonds={len(uncov_bonds_fmt)}"
             print(
-                f"[build-fig1a] JointMILP({eff_mode}) | Style={style_name} | lock={eff_lock} | overlay={eff_preserve} | "
-                f"{gm['n_edges']} HMBC | Pin={pm_a['bonds_covered']}/{pm_a['bonds_total']}b,{pm_a['isomers_falsified']}/{pm_a['isomers_total']}iso | "
-                f"Cross={gm['shaft_crossings']} Head={gm['head_head_clashes']+gm['head_shaft_clashes']} "
-                f"HeadBond={gm['head_bond_hits']} BondX={gm['bond_crossings']} Lbl={gm['label_hits']} | {sol.solve_time_s}s -> {cdxml_out}"
+                f"[build-fig1a] {engine_tag}({eff_mode}) | Style={style_name} | lock={eff_lock} | overlay={eff_preserve} | "
+                f"{gm['n_edges']} HMBC | Pin={pm_a['bonds_covered']}/{pm_a['bonds_total']}b,{pm_a['isomers_falsified']}/{pm_a['isomers_total']}iso"
+                f"{cegar_str} | Cross={gm['shaft_crossings']} Head={gm['head_head_clashes']+gm['head_shaft_clashes']} "
+                f"HeadBond={gm['head_bond_hits']} BondX={gm['bond_crossings']} Lbl={gm['label_hits']} | "
+                f"{cegar_summary.get('total_wall_s', sol.solve_time_s)}s -> {cdxml_out}"
             )
             return cdxml_out
     elif not HAS_HMBC_MILP_ENGINE and not legacy_fig1a:
@@ -3503,6 +3582,39 @@ def cmd_build_word(
             p_n.paragraph_format.space_before = Pt(2); p_n.paragraph_format.space_after = Pt(3)
             ar(p_n, hd, b=True, sz=9.5, col=BLUE); ar_chem(p_n, bd_txt, sz=9.5, col=BLUE)
 
+    # Append deterministic LSD-CEGAR global audit & blind-zone note if available
+    cegar_aud = spec.get("_cegar_audit")
+    if not cegar_aud:
+        milp_json_p = bd / f"Fig1A_{sid}_milp_audit.json"
+        if milp_json_p.is_file():
+            try:
+                cegar_aud = json.loads(milp_json_p.read_text(encoding="utf-8")).get("cegar")
+            except Exception:
+                cegar_aud = None
+    if isinstance(cegar_aud, dict) and (cegar_aud.get("enabled") or cegar_aud.get("uncoverable_bonds")):
+        uncov_b = cegar_aud.get("uncoverable_bonds") or []
+        if cegar_aud.get("enabled"):
+            if cegar_aud.get("certified_equivalent"):
+                c_txt = (
+                    f"已启用双向 LSD-CEGAR 全局认证：成图精选 HMBC 子集与实测全表在固定 1D/HSQC/COSY 约束下完全等价"
+                    f"（LSD 候选异构体数 Drawn = {cegar_aud.get('lsd_final_isomers')} == Full = {cegar_aud.get('lsd_full_isomers')}，"
+                    f"共 {cegar_aud.get('n_rounds')} 轮 / +{cegar_aud.get('total_cegar_cuts')} 条全局反例割，耗时 {cegar_aud.get('total_wall_s')} s）。"
+                )
+            else:
+                reason = cegar_aud.get("skipped_reason") or "未在轮次上限内完全收敛或全表达到 LSD 上限"
+                c_txt = (
+                    f"双向 LSD-CEGAR 审计提示：{reason}"
+                    f"（Drawn = {cegar_aud.get('lsd_final_isomers')} vs Full = {cegar_aud.get('lsd_full_isomers')}）。"
+                )
+        else:
+            c_txt = "当前使用局部联合 MILP 引擎（未检测到本地 LSD 3.5.3 二进制，未执行全局 CASE 枚举）。"
+        if uncov_b:
+            c_txt += f" 检测到 {len(uncov_b)} 条缺乏直接 2J/3J HMBC 覆盖的内部骨架/杂原子桥键（贫氢盲区，请结合高分辨质谱、化学位移或单晶/计算复核）：{', '.join(uncov_b)}。"
+        p_cg = doc.add_paragraph(); p_cg.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        p_cg.paragraph_format.space_before = Pt(2); p_cg.paragraph_format.space_after = Pt(3)
+        ar(p_cg, "CASE / LSD-CEGAR 全局证据审计：", b=True, sz=9.5, col=BLUE)
+        ar_chem(p_cg, c_txt, sz=9.5, col=BLUE)
+
     out_docx = Path(word_out).resolve() if word_out else (out_dir / f"{sid}_Structure_Elucidation.docx")
     out_docx.parent.mkdir(parents=True, exist_ok=True)
     doc.save(out_docx)
@@ -4642,12 +4754,16 @@ def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
         except Exception as e:
             pymol_status = f"fallback_pure_python ({e})"
 
+    lsd_exe, outlsd_exe = find_lsd_binaries() if HAS_LSD_CEGAR_ENGINE else (None, None)
     report = {
-        "cli_version": "1.0.0",
+        "cli_version": "1.1.0",
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "python": platform.python_version(),
         "uv": uv_path or "not_found",
         "hmbc_milp_engine": HAS_HMBC_MILP_ENGINE,
+        "lsd_cegar_engine": bool(HAS_LSD_CEGAR_ENGINE and lsd_exe),
+        "lsd_exe": str(lsd_exe) if lsd_exe else None,
+        "outlsd_exe": str(outlsd_exe) if outlsd_exe else None,
         "scipy_highs_ok": highs_ok,
         "scipy_highs_ms": highs_ms,
         "sans_font_selected": _SANS_FONT,
@@ -4657,10 +4773,14 @@ def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
-    print("=== NP NMR Suite v1.0.0 Environment Doctor ===")
+    print("=== NP NMR Suite v1.1.0 Environment Doctor ===")
     print(f"  OS / Arch       : {report['os']}")
     print(f"  Python / uv     : {report['python']} | uv={report['uv']}")
     print(f"  MILP Engine     : {'OK' if HAS_HMBC_MILP_ENGINE else 'MISSING'} | SciPy HiGHS={'OK' if highs_ok else 'FAIL'} ({highs_ms} ms)")
+    if lsd_exe:
+        print(f"  LSD-CEGAR       : OK ({lsd_exe}) [Bidirectional global CASE certification active]")
+    else:
+        print("  LSD-CEGAR       : not installed (optional; graceful fallback to Local Joint MILP)")
     print(f"  Sans Font       : {_SANS_FONT} (fallback chain active)")
     print(f"  PyMOL 600-dpi   : {pymol_status} (pure-Python 3D fallback always ready)")
     miss = [k for k, v in pkgs.items() if str(v).startswith("MISSING")]
@@ -4669,8 +4789,98 @@ def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
         raise SystemExit(1)
 
 
+def cmd_export_nmr_bundle(spec: dict, spec_path: Path, out_dir: Path, dpi: int = 300) -> None:
+    """Auto-export SI-ready processed 1D+2D .mnova + clean 1D .txt + 300 dpi PNGs into <out_dir>/NMR/.
+
+    Gracefully skips without failing `run-all` if nmr_source_path is missing, MestReNova is not installed,
+    or MestReNova GUI is currently open.
+    """
+    nmr_src_raw = str(spec.get("nmr_source_path") or "").strip()
+    if not nmr_src_raw:
+        print("[INFO] Skipped NMR/ bundle export (spec.json has no 'nmr_source_path').")
+        return
+    nmr_src = Path(nmr_src_raw)
+    if not nmr_src.is_absolute():
+        cand_rel = (spec_path.parent / nmr_src).resolve()
+        if cand_rel.exists():
+            nmr_src = cand_rel
+    if not nmr_src.exists():
+        print(f"[INFO] Skipped NMR/ bundle export (nmr_source_path not found on disk: {nmr_src_raw}).")
+        return
+
+    bridge_py = SKILL_DIR.parent / "local-nmr-bridge" / "scripts" / "nmr_bridge.py"
+    if not bridge_py.is_file():
+        print("[INFO] Skipped NMR/ bundle export (sibling local-nmr-bridge/scripts/nmr_bridge.py not found).")
+        return
+
+    uv_exe = shutil.which("uv")
+    if not uv_exe:
+        for cand_uv in (
+            Path.home() / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv"),
+            Path.home() / ".cargo" / "bin" / ("uv.exe" if os.name == "nt" else "uv"),
+        ):
+            if cand_uv.is_file():
+                uv_exe = str(cand_uv)
+                break
+
+    nmr_out_dir = out_dir / "NMR"
+    cmd = (
+        [uv_exe, "run", str(bridge_py)] if uv_exe else [sys.executable, str(bridge_py)]
+    ) + [
+        "analyze-1d",
+        str(nmr_src),
+        "--spec", str(spec_path.resolve()),
+        "--out-dir", str(nmr_out_dir),
+        "--file-tag", "NMR",
+        "--png",
+        "--dpi", str(dpi),
+        "--force",
+    ]
+    print(f"Exporting SI-ready 1D+2D NMR bundle to {nmr_out_dir} ...")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
+    except Exception as exc:
+        print(f"[INFO] Skipped NMR/ bundle export ({exc}). Publication figures/tables/Word remain complete.")
+        return
+
+    raw_out = (proc.stdout or "").strip()
+    parsed = None
+    for line in reversed(raw_out.splitlines()):
+        line_s = line.strip()
+        if line_s.startswith("{") and line_s.endswith("}"):
+            try:
+                parsed = json.loads(line_s)
+                break
+            except Exception:
+                pass
+
+    if proc.returncode != 0 or (isinstance(parsed, dict) and parsed.get("status") == "ERROR"):
+        err_msg = (parsed.get("error") if isinstance(parsed, dict) else None) or (proc.stderr or raw_out or "unknown error").strip()
+        if "MNOVA_GUI_RUNNING" in err_msg:
+            print("[INFO] Skipped NMR/ bundle export (MestReNova GUI is currently open; close Mnova and re-run analyze-1d if needed).")
+        elif "MestReNova" in err_msg or "not found" in err_msg.lower():
+            print(f"[INFO] Skipped NMR/ bundle export (MestReNova unavailable on this machine: {err_msg}).")
+        else:
+            print(f"[INFO] Skipped NMR/ bundle export ({err_msg}). Publication figures/tables/Word remain complete.")
+        return
+
+    if isinstance(parsed, dict):
+        saved = parsed.get("saved") or {}
+        n_png = len(saved.get("pngs") or [])
+        n_1d = len(parsed.get("spectra") or [])
+        n_2d = len(parsed.get("spectra_2d") or [])
+        print(
+            f"  [OK] NMR/ bundle ready ({n_1d} 1D + {n_2d} 2D): "
+            f"mnova={Path(saved['mnova']).name if saved.get('mnova') else 'none'}, "
+            f"txt={Path(saved['nmr_txt']).name if saved.get('nmr_txt') else 'none'}, "
+            f"{n_png} PNGs ({parsed.get('png_dpi', dpi)} dpi)"
+        )
+    else:
+        print(f"  [OK] NMR/ bundle exported to {nmr_out_dir}")
+
+
 def main():
-    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.0.0 (Joint MILP + JACS风 & JNP风)")
+    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.1.0 (Bidirectional LSD-CEGAR + Joint MILP + JACS风 & JNP风)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_doc = sub.add_parser("doctor", help="Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health")
     p_doc.add_argument("--check-pymol", action="store_true", help="Actively test PyMOL wheel availability")
@@ -4694,7 +4904,10 @@ def main():
             p.add_argument("--preserve-user-style", action="store_true", help="In-place XML overlay preserving user's native ChemDraw fonts & line widths (default: apply JACS/JNP style)")
             p.add_argument("--hmbc-mode", choices=("auto_aesthetic", "auto_compact", "fixed_manual"), default=None,
                            help="HMBC selection mode: 'auto_aesthetic' (default Sol 2), 'auto_compact' (Sol 1), or 'fixed_manual'")
-            p.add_argument("--legacy-fig1a", action="store_true", help="Use legacy legacy heuristic Fig 1A router instead of Joint MILP")
+            p.add_argument("--cegar", choices=("auto", "on", "off"), default="auto",
+                           help="Bidirectional LSD-CEGAR global CASE certification: 'auto' (default: enabled if LSD 3.5.3 found, else Local MILP), 'on', or 'off'")
+            p.add_argument("--no-cegar", action="store_true", help="Shortcut for --cegar off (skip LSD global certification for faster preview)")
+            p.add_argument("--legacy-fig1a", action="store_true", help="Use legacy heuristic Fig 1A router instead of Joint MILP")
         if name in ("render-3d", "run-all"):
             p.add_argument("--no-pymol", action="store_true", help="Force pure-Python 3D fallback renderer")
             p.add_argument("--fast-3d", action="store_true", help="Low-spec PC fast preview mode (12 conformers + 300 dpi 3D; HMBC MILP stays 100% lossless exact)")
@@ -4703,6 +4916,9 @@ def main():
             p.add_argument("--table-layout", choices=("auto", "double", "single"), default="auto",
                            help="Word Table 1 layout: 'auto' (7-col side-by-side if >16 rows, else 3-col), 'double', or 'single'")
             p.add_argument("--word-out", default=None, help="Optional custom output path for .docx (e.g. versioned _v2.docx)")
+        if name == "run-all":
+            p.add_argument("--no-nmr-export", action="store_true", help="Skip auto-exporting SI 1D+2D .mnova / .txt / PNG bundle into <out-dir>/NMR/")
+            p.add_argument("--nmr-dpi", type=int, default=300, help="PNG DPI for auto-exported SI 1D+2D spectra in NMR/ (default: 300)")
 
     p_ser = sub.add_parser("build-series-tables", help="Build JNP multi-compound / known-compound 13C & 1H comparison tables (Word + Excel)")
     p_ser.add_argument("--series-spec", default=None, help="Lightweight series_spec.json path")
@@ -4765,6 +4981,7 @@ def main():
     lock_arg = True if (getattr(args, "lock_structure", False) or bool(user_cdx)) else None
     pres_arg = True if getattr(args, "preserve_user_style", False) else None
     hmbc_mode_arg = getattr(args, "hmbc_mode", None)
+    cegar_arg = "off" if getattr(args, "no_cegar", False) else getattr(args, "cegar", "auto")
     allow_h_arg = bool(getattr(args, "allow_h_nudge", False))
     legacy_arg = bool(getattr(args, "legacy_fig1a", False))
 
@@ -4779,6 +4996,7 @@ def main():
             spec, out_dir, style_name, preset, overrides,
             hmbc_mode=hmbc_mode_arg, lock_structure=lock_arg,
             preserve_user_style=pres_arg, allow_h_nudge=allow_h_arg, legacy_fig1a=legacy_arg,
+            cegar=cegar_arg,
         )
     elif args.cmd == "render-3d":
         cmd_render_3d(spec, out_dir, style_name, preset, overrides, no_pymol=args.no_pymol, fast_3d=args.fast_3d)
@@ -4791,17 +5009,20 @@ def main():
         cmd_validate(spec, out_dir, strict_exit=True)
         # Always deliver standalone full-stereo plain structure (.cdxml + .png) alongside COSY/HMBC elucidation figure
         cmd_export_plain_structure(spec, out_dir)
-        # Run Fig 1A before Excel/Word so MILP-selected key HMBCs sync automatically into Excel 2D Audit & Word prose!
+        # Run Fig 1A before Excel/Word so MILP/CEGAR-selected key HMBCs sync automatically into Excel 2D Audit & Word prose!
         cmd_build_fig1a(
             spec, out_dir, style_name, preset, overrides,
             hmbc_mode=hmbc_mode_arg, lock_structure=lock_arg,
             preserve_user_style=pres_arg, allow_h_nudge=allow_h_arg, legacy_fig1a=legacy_arg,
+            cegar=cegar_arg,
         )
         cmd_build_excel(spec, out_dir, style_name, preset)
         cmd_render_3d(spec, out_dir, style_name, preset, overrides, no_pymol=args.no_pymol, fast_3d=args.fast_3d)
         cmd_build_combined(spec, out_dir, style_name, preset, overrides)
         cmd_build_word(spec, out_dir, style_name, preset, track_blue=args.track_blue,
                        table_layout=args.table_layout, word_out=args.word_out)
+        if not getattr(args, "no_nmr_export", False):
+            cmd_export_nmr_bundle(spec, Path(args.spec), out_dir, dpi=getattr(args, "nmr_dpi", 300))
 
 
 if __name__ == "__main__":

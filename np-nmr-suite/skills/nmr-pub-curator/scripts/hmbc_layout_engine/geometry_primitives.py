@@ -1502,16 +1502,3 @@ def curve_pair_interaction(ci: CurveCandidate, cj: CurveCandidate) -> dict:
 
     return res
 
-
-if __name__ == "__main__":
-    import sys, time
-    from .graph_pinning import build_pinning_model
-
-    if len(sys.argv) < 3:
-        print("Usage: python -m hmbc_layout_engine.geometry_primitives <spec.json> <structure.cdxml>")
-        raise SystemExit(2)
-    t0 = time.perf_counter()
-    md = load_molecule(Path(sys.argv[1]), Path(sys.argv[2]))
-    pm = build_pinning_model(md)
-    sg = build_scene_geometry(md, pm.candidate_edges)
-    print(f"OK ({time.perf_counter()-t0:.2f}s): curves={sum(len(v) for v in sg.curve_cands.values())}, labels={sum(len(v) for v in sg.label_cands.values())}")

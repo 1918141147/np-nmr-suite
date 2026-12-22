@@ -810,16 +810,57 @@ def _infer_proton_label(pos: str, subpos: str, ctype: str | None) -> str:
     return f"H-{p}{sp}"
 
 
+def _parse_mult_physics(rest: str, js: list[float], freq_h_mhz: float) -> tuple[str, str, float]:
+    """Infer physical multiplet kind ('s', 'br_s', 'j_mult', 'm'), pattern letters, and exact first-order total J span (ppm)."""
+    rest_l = rest.lower()
+    is_broad = bool(re.search(r"\bbr\.?\b", rest_l))
+    # Strip parenthetical J-value clauses & noise words to read multiplicity token cleanly
+    no_paren = re.sub(r"\([^)]*\)", " ", rest_l)
+    no_paren = re.sub(r"\b(?:br\.?|app\.?|apparent|overlapped|overlap|ovlp\.?|h|\d+h)\b", " ", no_paren)
+    no_paren = re.sub(r"[,;:/\-]+", " ", no_paren).strip()
+    m_tok = re.search(r"\b(sept|sext|quint|pent|[dtq]{1,4}|s|m|p)\b", no_paren)
+    tok = m_tok.group(1) if m_tok else ""
+
+    if js:
+        # Compute exact first-order outer-to-outer splitting sum:
+        # d=1*J, t=2*J, q=3*J, quint/p=4*J, sext=5*J, sept=6*J
+        factors: list[int] = []
+        if tok in {"quint", "pent", "p"}:
+            factors = [4]
+        elif tok == "sext":
+            factors = [5]
+        elif tok == "sept":
+            factors = [6]
+        elif tok and all(ch in "dtq" for ch in tok):
+            fmap = {"d": 1, "t": 2, "q": 3}
+            factors = [fmap[ch] for ch in tok]
+
+        if factors and len(factors) == len(js):
+            total_j_hz = sum(f * j for f, j in zip(factors, js))
+        elif factors and len(js) == 1:
+            total_j_hz = sum(factors) * js[0]
+        else:
+            total_j_hz = sum(js)
+        total_j_ppm = total_j_hz / max(freq_h_mhz, 200.0)
+        return ("j_mult", tok or ("d" if len(js) == 1 else "m"), round(total_j_ppm, 5))
+
+    if tok == "s" or (is_broad and tok in {"", "s"}):
+        return ("br_s" if is_broad else "s", "br s" if is_broad else "s", 0.0)
+    return ("m", tok or "m", 0.0)
+
+
 def _parse_single_dh_segment(seg: str, freq_h_mhz: float) -> dict[str, Any] | None:
     s = seg.strip()
     if not s or s.lower() in {"-", "—", "–", "nd", "n.d.", "none", "n/a"}:
         return None
     # Match either range "2.33-2.26" / "2.33–2.26" or single shift "3.42"
     m_rng = re.search(r"(-?\d+(?:\.\d+)?)\s*[–—\-]\s*(-?\d+(?:\.\d+)?)", s)
+    has_explicit_range = False
     if m_rng:
         a, b = float(m_rng.group(1)), float(m_rng.group(2))
         center = 0.5 * (a + b)
-        base_half = 0.5 * abs(a - b) + 0.014
+        base_half = 0.5 * abs(a - b) + 0.008
+        has_explicit_range = True
         rest = s[m_rng.end():]
     else:
         m_one = re.search(r"(-?\d+(?:\.\d+)?)", s)
@@ -837,36 +878,36 @@ def _parse_single_dh_segment(seg: str, freq_h_mhz: float) -> dict[str, Any] | No
         explicit_h = int(m_eh.group(1))
 
     # Extract J values inside parentheses (e.g. "(10.5, 8.9, 3.1)" or "(dd, J = 13.3, 8.9 Hz)")
+    # Strip explicit proton counts like "(2H)" first so "2H" is NEVER misparsed as J = 2.0 Hz!
     js: list[float] = []
     for paren in re.findall(r"\(([^)]*)\)", rest):
-        for tok in re.findall(r"\d+(?:\.\d+)?", paren):
+        paren_clean = re.sub(r"\b\d+\s*H\b", " ", paren, flags=re.I)
+        for tok in re.findall(r"\d+(?:\.\d+)?", paren_clean):
             val = float(tok)
             if 0.4 <= val <= 32.0:
                 js.append(val)
 
-    # Determine multiplicity keyword
-    is_broad = ("br" in rest_l)
-    is_singlet = bool(re.search(r"\b(?:br\s+)?s\b", rest_l)) and not js
-    is_multiplet = bool(re.search(r"\bm\b", rest_l)) and not js
+    mult_kind, mult_letters, total_j_ppm = _parse_mult_physics(rest, js, freq_h_mhz)
 
     if base_half is None:
-        if js:
-            j_sum_ppm = sum(js) / max(freq_h_mhz, 200.0)
-            half_span = max(0.018, j_sum_ppm * 0.55 + 0.014)
-        elif is_broad:
-            half_span = 0.036
-        elif is_singlet:
-            half_span = 0.018
-        elif is_multiplet:
-            half_span = 0.030
+        if mult_kind == "j_mult" and total_j_ppm > 0:
+            half_span = max(0.009, 0.5 * total_j_ppm + 0.0045)
+        elif mult_kind == "br_s":
+            half_span = 0.022
+        elif mult_kind == "s":
+            half_span = 0.008
         else:
-            half_span = 0.024
+            half_span = 0.015
     else:
-        half_span = max(0.018, base_half)
+        half_span = max(0.010, base_half)
 
     return {
         "center_ppm": round(center, 4),
         "half_span_ppm": round(min(half_span, 0.12), 4),
+        "mult_kind": mult_kind,
+        "mult_letters": mult_letters,
+        "total_j_ppm": total_j_ppm,
+        "has_explicit_range": has_explicit_range,
         "explicit_h": explicit_h,
         "overlapped_hint": overlapped,
         "js": js,
@@ -902,6 +943,7 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
         footnotes = dict(raw.get("footnotes_1h") or {})
         footnotes.update(chosen.get("footnotes") or {})
         nmr_src = chosen.get("nmr_source_path") or raw.get("nmr_source_path")
+        int_overrides = chosen.get("integral_overrides_1h") or raw.get("integral_overrides_1h") or None
     else:
         comp_id = str(raw.get("compound_id") or sp.stem)
         solvent = str(raw.get("solvent") or "CDCl3")
@@ -910,6 +952,7 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
         rows = raw.get("rows") or []
         footnotes = raw.get("footnotes") or {}
         nmr_src = raw.get("nmr_source_path")
+        int_overrides = raw.get("integral_overrides_1h") or None
 
     # Pre-pass: inherit parent ctype for split CH2 a/b rows & count rows per pos
     pos_ctype: dict[str, str] = {}
@@ -924,18 +967,33 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
             pos_h_row_count[pos] = pos_h_row_count.get(pos, 0) + 1
 
     protons: list[dict[str, Any]] = []
-    carbons: list[dict[str, Any]] = []
-    spec_1h_items: list[tuple[float, str]] = []
+    carbons_raw: list[dict[str, Any]] = []
+    seen_carbon_keys: set[tuple[str, float]] = set()
+    spec_1h_items: list[tuple[float, str, int]] = []
 
     for r in rows:
         pos = str(r.get("pos", "")).strip()
         subpos = str(r.get("subpos") or "").strip()
         ct_raw = r.get("ctype")
         ctype = str(ct_raw).strip().upper() if ct_raw else pos_ctype.get(pos, "")
+        dh_raw_cell = str(r.get("dH") or "").strip()
+        dh_norm = "" if dh_raw_cell.lower() in {"", "-", "—", "–", "nd", "none"} else re.sub(r"\s+", " ", dh_raw_cell).lower()
         dc = r.get("dC")
         if dc is not None:
             try:
-                carbons.append({"pos": pos, "dC": float(dc), "ctype": ctype or "C"})
+                dc_val = float(dc)
+                pos_base = re.sub(r"[abAB]$", "", pos) if not subpos else pos
+                ckey = (pos_base, round(dc_val, 2))
+                if ckey not in seen_carbon_keys:
+                    seen_carbon_keys.add(ckey)
+                    is_sym_pos = bool(re.search(r"[/,]", pos_base))
+                    carbons_raw.append({
+                        "pos": pos_base,
+                        "dC": dc_val,
+                        "ctype": ctype or "C",
+                        "dh_norm": dh_norm,
+                        "equiv_carbons": 2 if is_sym_pos else 1,
+                    })
             except (TypeError, ValueError):
                 pass
 
@@ -966,12 +1024,17 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
             if ps["explicit_h"] is not None:
                 exp_h = ps["explicit_h"]
             elif is_exch:
-                exp_h = 2 if pos_u.endswith("NH2") else 1
+                if pos_u.endswith("NH2"):
+                    # Split amide NH2 (e.g. "5.40, br s; 5.30, br s" or a/b rows) -> 1H each
+                    exp_h = 1 if (subpos or pos_h_row_count.get(pos, 1) >= 2 or len(parsed_segs) >= 2) else 2
+                else:
+                    exp_h = 1
             elif ctype == "CH3" or any(k in pos_u for k in ("OCH3", "NCH3", "OME", "NME")):
                 exp_h = 6 if is_sym_pair else 3
             elif ctype == "CH2":
-                # 1H per row if split across a/b rows or multiple segments; else 2H
-                if subpos or pos_h_row_count.get(pos, 1) >= 2 or len(parsed_segs) >= 2:
+                # 1H per row if split across a/b rows (via subpos, pos suffix like "18a", or multiple segments); else 2H
+                pos_is_split_ab = bool(re.search(r"\d['′]?[ab]$", pos, re.I))
+                if subpos or pos_is_split_ab or pos_h_row_count.get(pos, 1) >= 2 or len(parsed_segs) >= 2:
                     exp_h = 1
                 else:
                     exp_h = 2
@@ -986,43 +1049,81 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
                 "ctype": ctype or ("EXCH" if is_exch else "CH"),
                 "center_ppm": ps["center_ppm"],
                 "half_span_ppm": ps["half_span_ppm"],
+                "mult_kind": ps["mult_kind"],
+                "mult_letters": ps["mult_letters"],
+                "total_j_ppm": ps["total_j_ppm"],
+                "has_explicit_range": ps["has_explicit_range"],
                 "expected_h": exp_h,
                 "exchangeable": is_exch,
                 "overlapped_hint": ps["overlapped_hint"] or fn_overlap,
                 "dH_raw": ps["raw_seg"],
             })
 
-            # Format clean JMC/JNP 1H text token: "δ (mult, J = ... Hz, nH)"
             raw_clean = re.sub(r"\s+", " ", ps["raw_seg"]).strip()
-            # Convert JNP "2.28, t (11.4)" -> "2.28 (t, J = 11.4 Hz, 1H)"
-            m_jnp = re.match(r"^([\-0-9.]+(?:\s*[–\-]\s*[\-0-9.]+)?)\s*,\s*(.+)$", raw_clean)
-            if m_jnp:
-                sh_part, tail = m_jnp.group(1).strip(), m_jnp.group(2).strip()
-                m_tp = re.match(r"^([a-zA-Z\s]+?)\s*\(([^)]+)\)$", tail)
-                if m_tp:
-                    mult_str, inner = m_tp.group(1).strip(), m_tp.group(2).strip()
-                    if re.search(r"^\d", inner):
-                        desc = f"{mult_str}, J = {inner} Hz, {exp_h}H"
-                    else:
-                        desc = f"{mult_str}, {inner}, {exp_h}H"
-                else:
-                    desc = f"{tail}, {exp_h}H"
-                token = f"{sh_part} ({desc})"
-            else:
-                if f"{exp_h}H" not in raw_clean:
-                    token = f"{raw_clean} ({exp_h}H)" if "(" not in raw_clean else raw_clean.rstrip(")") + f", {exp_h}H)"
-                else:
-                    token = raw_clean
-            spec_1h_items.append((ps["center_ppm"], token))
+            spec_1h_items.append((ps["center_ppm"], raw_clean, exp_h))
 
-    spec_1h_items.sort(key=lambda x: -x[0])
+    # Merge identical (center_ppm, raw_clean) entries (e.g. symmetric para-aryl H-5'/9' or exact overlap) in 1H text
+    merged_1h: list[tuple[float, str, int]] = []
+    for c_ppm, raw_clean, eh in sorted(spec_1h_items, key=lambda x: -x[0]):
+        if merged_1h and abs(merged_1h[-1][0] - c_ppm) < 1e-4 and merged_1h[-1][1] == raw_clean:
+            prev_c, prev_raw, prev_h = merged_1h[-1]
+            merged_1h[-1] = (prev_c, prev_raw, prev_h + eh)
+        else:
+            merged_1h.append((c_ppm, raw_clean, eh))
+
+    formatted_1h_tokens: list[str] = []
+    for _, raw_clean, exp_h in merged_1h:
+        # Format clean JMC/JNP 1H text token: "δ (mult, J = ... Hz, nH)"
+        m_jnp = re.match(r"^([\-0-9.]+(?:\s*[–\-]\s*[\-0-9.]+)?)\s*,\s*(.+)$", raw_clean)
+        if m_jnp:
+            sh_part, tail = m_jnp.group(1).strip(), m_jnp.group(2).strip()
+            m_tp = re.match(r"^([a-zA-Z\s]+?)\s*\(([^)]+)\)$", tail)
+            if m_tp:
+                mult_str, inner = m_tp.group(1).strip(), m_tp.group(2).strip()
+                if re.search(r"^\d", inner):
+                    desc = f"{mult_str}, J = {inner} Hz, {exp_h}H"
+                else:
+                    desc = f"{mult_str}, {inner}, {exp_h}H"
+            else:
+                desc = f"{tail}, {exp_h}H"
+            token = f"{sh_part} ({desc})"
+        else:
+            if not re.search(r"\b\d+H\b", raw_clean):
+                token = f"{raw_clean} ({exp_h}H)" if "(" not in raw_clean else raw_clean.rstrip(")") + f", {exp_h}H)"
+            else:
+                token = raw_clean
+        formatted_1h_tokens.append(token)
+
     spec_1h_text = (
         f"¹H NMR ({int(round(freq_h))} MHz, {solvent}) δ "
-        + ", ".join(tok for _, tok in spec_1h_items)
+        + ", ".join(formatted_1h_tokens)
         + "."
-        if spec_1h_items
+        if formatted_1h_tokens
         else ""
     )
+
+    # Collapse chemically equivalent protonated carbons (e.g. para-phenyl C-5'/9' or C-6'/8' sharing
+    # identical dC, ctype, and non-empty dH) into 1 experimental 13C target (equiv_carbons=2), while
+    # preserving non-equivalent closely-spaced carbons (e.g. C-4 [C, 51.0] vs C-7 [CH, 51.0]) as 2 targets!
+    carbons: list[dict[str, Any]] = []
+    equiv_map: dict[tuple[float, str, str], int] = {}
+    for c_item in carbons_raw:
+        ct = c_item["ctype"]
+        dh_n = c_item["dh_norm"]
+        if ct in {"CH", "CH2", "CH3"} and dh_n:
+            ekey = (round(c_item["dC"], 1), ct, dh_n)
+            if ekey in equiv_map:
+                idx_e = equiv_map[ekey]
+                carbons[idx_e]["pos"] = f"{carbons[idx_e]['pos']}/{c_item['pos']}"
+                carbons[idx_e]["equiv_carbons"] += c_item["equiv_carbons"]
+                continue
+            equiv_map[ekey] = len(carbons)
+        carbons.append({
+            "pos": c_item["pos"],
+            "dC": c_item["dC"],
+            "ctype": ct,
+            "equiv_carbons": c_item["equiv_carbons"],
+        })
 
     return {
         "spec_path": str(sp),
@@ -1033,6 +1134,7 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
         "nmr_source_path": nmr_src,
         "protons": protons,
         "carbons": carbons,
+        "integral_overrides_1h": int_overrides,
         "spec_1h_text": spec_1h_text,
     }
 
@@ -1042,9 +1144,9 @@ def _render_pdf_pages_to_png(
     processed_pages: list[dict[str, Any]],
     png_prefix: Path,
     dpi: int = 300,
-    pad: int = 18,
+    pad: int = 14,
 ) -> list[str]:
-    """Rasterize ONLY the processed 1D vector PDF pages to crisp high-DPI whitespace-trimmed PNGs."""
+    """Rasterize processed SI vector PDF pages (1D + 2D) to crisp high-DPI whitespace-trimmed PNGs."""
     import fitz
     from PIL import Image, ImageChops
 
@@ -1113,6 +1215,8 @@ def _match_13c_against_spec(obs_peaks: list[float], spec_carbons: list[dict[str,
     obs_rem = list(obs_peaks)
     matched: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
+    total_c_atoms = sum(int(sc.get("equiv_carbons", 1)) for sc in spec_carbons)
+    matched_c_atoms = 0
     for sc in sorted(spec_carbons, key=lambda x: -x["dC"]):
         best_i, best_d = -1, 1e9
         for i, op in enumerate(obs_rem):
@@ -1121,12 +1225,16 @@ def _match_13c_against_spec(obs_peaks: list[float], spec_carbons: list[dict[str,
                 best_d, best_i = diff, i
         if best_i >= 0 and best_d <= tol:
             op = obs_rem.pop(best_i)
-            matched.append({"pos": sc["pos"], "spec": sc["dC"], "obs": op, "diff": round(op - sc["dC"], 2)})
+            eq_c = int(sc.get("equiv_carbons", 1))
+            matched_c_atoms += eq_c
+            matched.append({"pos": sc["pos"], "spec": sc["dC"], "obs": op, "diff": round(op - sc["dC"], 2), "equiv_carbons": eq_c})
         else:
-            missing.append({"pos": sc["pos"], "spec": sc["dC"], "ctype": sc["ctype"]})
+            missing.append({"pos": sc["pos"], "spec": sc["dC"], "ctype": sc["ctype"], "equiv_carbons": int(sc.get("equiv_carbons", 1))})
     return {
-        "expected": len(spec_carbons),
-        "matched": len(matched),
+        "expected_signals": len(spec_carbons),
+        "matched_signals": len(matched),
+        "expected_carbons": total_c_atoms,
+        "matched_carbons": matched_c_atoms,
         "missing": missing,
         "extra_obs_ppm": [round(x, 1) for x in obs_rem],
     }
@@ -1138,6 +1246,9 @@ def _build_1d_nmr_txt(res: dict[str, Any], spec_info: dict[str, Any] | None, hea
 
     for sp in res.get("spectra", []):
         nuc = sp.get("nuc")
+        exp_u = str(sp.get("exp") or "").upper()
+        if "DEPT" in exp_u:
+            continue
         mhz = sp.get("mhz") or (150 if nuc == "13C" else 600)
         solv = sp.get("solv") or (spec_info["solvent"] if spec_info else "solvent")
         if nuc == "1H":
@@ -1178,13 +1289,15 @@ def analyze_1d_si(
     min_integral_h: float = 0.25,
     drop_impurities: bool = True,
     include_dept: bool = False,
+    include_2d: bool = True,
+    file_tag: str = "SI1D",
     hide_title: bool = True,
     hide_1d_yaxis: bool = True,
     range_1h: tuple[float, float] | None = None,
     range_13c: tuple[float, float] | None = None,
     mnova_exe: str | None = None,
 ) -> dict[str, Any]:
-    """Run Mnova 14 publication-clean 1D 1H/13C peak picking + spec-guided/auto 1H integration.
+    """Run Mnova 14 publication-clean 1D 1H/13C peak picking + spec-guided 1H integration + clean SI 2D export.
 
     NEVER overwrites source .mnova. Outputs go strictly to new versioned files in out_dir.
     """
@@ -1221,9 +1334,36 @@ def analyze_1d_si(
                 c_fids.append(str(fid_f))
             elif "DEPT" in et and include_dept:
                 dept_fids.append(str(fid_f))
-        input_paths = h_fids + c_fids + dept_fids
+        twod_paths: list[str] = []
+        if include_2d:
+            # Standard publication SI order: HSQC -> COSY -> HMBC -> NOESY -> ROESY -> TOCSY -> other
+            _order_2d = {"HSQC": 0, "HMQC": 0, "COSY": 1, "HMBC": 2, "NOESY": 3, "ROESY": 4, "TOCSY": 5}
+            cand_2d: list[tuple[int, str, str]] = []
+            for sp2 in summ.get("spectra_2d", []):
+                ep2 = Path(sp2["exp_path"])
+                et2 = str(sp2.get("experiment_type", "")).upper()
+                # For standard (non-NUS) 2D, open raw `ser` so Mnova performs clean FT + auto-phasing (avoids unphased Bruker 2rr);
+                # for NUS 2D (`nuslist` present), prefer Bruker-reconstructed `pdata/1/2rr` if available, else `ser`.
+                f_2rr = ep2 / "pdata" / "1" / "2rr"
+                f_ser = ep2 / "ser"
+                is_nus = (ep2 / "nuslist").is_file()
+                if is_nus:
+                    chosen = f_2rr if f_2rr.is_file() else (f_ser if f_ser.is_file() else None)
+                else:
+                    chosen = f_ser if f_ser.is_file() else (f_2rr if f_2rr.is_file() else None)
+                if chosen is None:
+                    continue
+                rank = 99
+                for k_name, k_rank in _order_2d.items():
+                    if k_name in et2:
+                        rank = k_rank
+                        break
+                cand_2d.append((rank, str(sp2.get("expno", "")), str(chosen)))
+            cand_2d.sort(key=lambda x: (x[0], x[1]))
+            twod_paths = [x[2] for x in cand_2d]
+        input_paths = h_fids + c_fids + dept_fids + twod_paths
         if not input_paths:
-            raise ValueError(f"No 1D 1H/13C Bruker fid files found in {src}")
+            raise ValueError(f"No 1D/2D Bruker NMR files found in {src}")
         is_mnova = False
 
     write_any = save_mnova or export_pdf or export_png or (export_txt and out_dir is not None)
@@ -1231,13 +1371,15 @@ def analyze_1d_si(
     if write_any:
         out.mkdir(parents=True, exist_ok=True)
 
-    # Pick a clean shared versioned stem (_SI1D_v1, _SI1D_v2, ...) so all outputs stay synced & never overwrite
+    # Pick a clean shared versioned stem (_SI1D_v1 or _NMR_v1, ...) so all outputs stay synced & never overwrite
+    clean_tag = re.sub(r"[^A-Za-z0-9_-]+", "", (file_tag or "SI1D")).strip("_-") or "SI1D"
+    txt_suffix = ".txt" if clean_tag.upper() == "NMR" else "_NMR.txt"
     ver = 1
     while True:
-        ver_stem = f"{safe_stem}_SI1D_v{ver}"
+        ver_stem = f"{safe_stem}_{clean_tag}_v{ver}"
         cand_mnova = out / f"{ver_stem}.mnova"
         cand_pdf = out / f"{ver_stem}.pdf"
-        cand_txt = out / f"{ver_stem}_NMR.txt"
+        cand_txt = out / f"{ver_stem}{txt_suffix}"
         existing_pngs = list(out.glob(f"{ver_stem}_p*.png"))
         conflict = (
             cand_mnova.exists()
@@ -1291,9 +1433,13 @@ def analyze_1d_si(
         "show_multiplets": False,
         "hide_title": hide_title,
         "hide_1d_yaxis": hide_1d_yaxis,
+        "include_dept": include_dept,
+        "include_2d": include_2d,
         "range_1h": list(range_1h) if range_1h else None,
         "range_13c": list(range_13c) if range_13c else None,
         "spec_protons": spec_info["protons"] if spec_info else None,
+        "spec_carbons": spec_info["carbons"] if (spec_info and spec_info.get("carbons")) else None,
+        "spec_integral_overrides": spec_info.get("integral_overrides_1h") if spec_info else None,
         "output_mnova": output_mnova,
         "output_pdf": output_pdf,
         "output_png_prefix": output_png_prefix_js,
@@ -1322,7 +1468,7 @@ def analyze_1d_si(
         # Export publication-style 1D characterization text (+ spec self-audit)
         if export_txt and (out_dir is not None or save_mnova or export_pdf or export_png):
             txt_content = _build_1d_nmr_txt(res, spec_info, header_label=base_name)
-            txt_path = out / f"{ver_stem}_NMR.txt"
+            txt_path = out / f"{ver_stem}{txt_suffix}"
             txt_path.write_text(txt_content, encoding="utf-8")
             res.setdefault("saved", {})["nmr_txt"] = str(txt_path)
         elif spec_info and spec_info.get("carbons"):
@@ -1421,6 +1567,8 @@ def build_cli() -> argparse.ArgumentParser:
     p_a1d.add_argument("--min-integral-h", type=float, default=0.25, help="Drop sub-threshold noise integrals below H count in blind mode (default 0.25)")
     p_a1d.add_argument("--keep-impurities", action="store_true", help="Keep Mnova-classified Impurity/CS_Ref grey peak ticks (hidden by default for clean SI)")
     p_a1d.add_argument("--include-dept", action="store_true", help="Include DEPT spectra when importing from Bruker dir")
+    p_a1d.add_argument("--no-2d", action="store_true", help="Skip 2D SI styling/inclusion & 2D PNG export (1D only)")
+    p_a1d.add_argument("--file-tag", default="SI1D", help="Filename tag before _v<N> (default 'SI1D'; use 'NMR' for run-all NMR/ bundle)")
     p_a1d.add_argument("--show-title", action="store_true", help="Keep top-left raw filename visible (hidden by default for SI)")
     p_a1d.add_argument("--show-yaxis", action="store_true", help="Keep 1D vertical Y-axis ticks visible (hidden by default for SI)")
     p_a1d.add_argument("--range-1h", type=_parse_range, default=None, help="1H display window 'low,high' ppm")
@@ -1488,6 +1636,7 @@ def main() -> None:
                 auto_ref=ar_flag, auto_baseline=ab_flag, ref_ppm=args.ref_ppm, ref_h=args.ref_h,
                 total_h=args.total_h, min_rel_peak=args.min_rel_peak, min_integral_h=args.min_integral_h,
                 drop_impurities=(not args.keep_impurities), include_dept=args.include_dept,
+                include_2d=(not args.no_2d), file_tag=args.file_tag,
                 hide_title=(not args.show_title), hide_1d_yaxis=(not args.show_yaxis),
                 range_1h=args.range_1h, range_13c=args.range_13c, mnova_exe=args.mnova_exe,
             )

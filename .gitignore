@@ -12,6 +12,12 @@ _build/
 *.log
 *.tmp
 
+# Third-party GPL LSD binaries/sources (for private colleague all-in-one bundles ONLY; never push to public MIT repo)
+**/tools/lsd/
+**/tools/lsd_src/
+**/tools/lsd_mac_x86_64/
+*all-in-one*.zip
+
 # OS / Editor artifacts
 .DS_Store
 Thumbs.db

@@ -1,4 +1,4 @@
-"""CDXML Exporters (ACS 1996 Styled + Zero-Drift In-Place User Overlay) for np-nmr-pub-kit v1.5."""
+"""CDXML Exporters (ACS 1996 Styled + Zero-Drift In-Place User Overlay) for NP NMR Suite v1.1."""
 from __future__ import annotations
 
 import re
@@ -88,6 +88,14 @@ def export_styled_cdxml(
         adj_pts[j1].append(pts[j2])
         adj_pts[j2].append(pts[j1])
 
+    # Map atom label -> formal charge from RDKit mol (e.g. pyrylium [O+], quaternary [N+])
+    formal_charges: Dict[str, int] = {}
+    for _at in md.mol.GetAtoms():
+        if _at.HasProp("jnp"):
+            _chg = int(_at.GetFormalCharge())
+            if _chg != 0:
+                formal_charges[_at.GetProp("jnp")] = _chg
+
     for k, xy in pts.items():
         nid = nid_next()
         node_ids[k] = nid
@@ -98,19 +106,25 @@ def export_styled_cdxml(
         else:
             sym = pt_el_sym.get(el, "X")
             nh = nhyds.get(k, 0)
+            chg = formal_charges.get(k, 0)
             txt_lbl = sym if nh == 0 else (f"{sym}H" if nh == 1 else f"{sym}H{nh}")
-            js = "Center"
+            js = "Auto"
             if adj_pts[k]:
                 dx_n = float(np.mean([p[0] for p in adj_pts[k]]) - xy[0])
-                js = "Right" if dx_n > 3.0 else ("Left" if dx_n < -3.0 else "Center")
-            if js == "Right" and nh >= 1:
-                txt_lbl = f"H{sym}" if nh == 1 else f"H{nh}{sym}"
+                js = "Right" if dx_n > 3.0 else ("Left" if dx_n < -3.0 else "Auto")
+            # Note: ChemDraw Desktop automatically reverses NH/OH -> HN/HO when LabelJustification="Right";
+            # pre-reversing inside CDXML text causes double-flip back to "NH"! Keep canonical formula order.
+            if chg > 0:
+                txt_lbl += "+" if chg == 1 else f"{chg}+"
+            elif chg < 0:
+                txt_lbl += "-" if chg == -1 else f"{-chg}-"
             is_bold = bool(pa.get("heteroatom_bold", True) or el == 1)
             sz_lbl = pa.get("explicit_h_size_pt", 8.2) if el == 1 else pa.get("heteroatom_size_pt", 9.8)
             nh_attr = f' NumHydrogens="{nh}"' if nh > 0 else ""
+            chg_attr = f' Charge="{chg}"' if chg != 0 else ""
             spans_xml = format_cdxml_formula_spans(txt_lbl, sz_lbl, is_bold)
             flines.append(
-                f'    <n id="{nid}" p="{xy[0]:.2f} {xy[1]:.2f}" Z="{z}" Element="{el}"{nh_attr}>'
+                f'    <n id="{nid}" p="{xy[0]:.2f} {xy[1]:.2f}" Z="{z}" Element="{el}"{nh_attr}{chg_attr}>'
                 f'<t id="{nid_next()}" p="{xy[0]:.2f} {xy[1]:.2f}" LabelJustification="{js}" Justification="{js}">'
                 f'{spans_xml}</t></n>'
             )
@@ -173,7 +187,7 @@ def export_styled_cdxml(
 
     xml = f'''<?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >
-<CDXML CreationProgram="np-nmr-pub-kit-v1.5"
+<CDXML CreationProgram="nmr-cegar-v1.5"
  BondLength="{pa["bond_length_pt"]:.1f}" BondSpacing="18" ChainAngle="120"
  LineWidth="{pa["line_width_pt"]:.2f}" BoldWidth="{pa["bold_width_pt"]:.1f}" MarginWidth="1.6" HashSpacing="2.5"
  LabelFont="3" LabelSize="10" CaptionFont="3" CaptionSize="10"

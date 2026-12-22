@@ -171,7 +171,11 @@ def load_cdxml_2d(
                 sxy = np.array(list(map(float, sn.attrib.get("p", f"{x} {y}").split())), float)
                 node_info[snid] = {"el": sel, "xy": xy_arr.copy(), "orig_xy": sxy, "is_superatom_member": True, "super_parent": nid}
                 if sel != 1:
-                    id_to_idx[snid] = rw.AddAtom(Chem.Atom(sel))
+                    sat = Chem.Atom(sel)
+                    schg = int(sn.attrib.get("Charge", "0") or 0)
+                    if schg != 0:
+                        sat.SetFormalCharge(schg)
+                    id_to_idx[snid] = rw.AddAtom(sat)
                     sub_heavy_ids.append(snid)
             attach_snid: Optional[str] = None
             for sb in sub_frag.findall("b"):
@@ -199,9 +203,13 @@ def load_cdxml_2d(
                 }
             continue
 
-        node_info[nid] = {"el": el, "xy": xy_arr, "is_superatom_member": False}
+        chg = int(n.attrib.get("Charge", "0") or 0)
+        node_info[nid] = {"el": el, "xy": xy_arr, "charge": chg, "is_superatom_member": False}
         if el != 1:
-            id_to_idx[nid] = rw.AddAtom(Chem.Atom(el))
+            at_obj = Chem.Atom(el)
+            if chg != 0:
+                at_obj.SetFormalCharge(chg)
+            id_to_idx[nid] = rw.AddAtom(at_obj)
 
     # Add bonds (rerouting external bonds that connect to a superatom to its attachment atom)
     wedge_bonds_for_stereo: List[Tuple[int, int, str]] = []
@@ -221,6 +229,10 @@ def load_cdxml_2d(
             rw.AddBond(id_to_idx[b1], id_to_idx[b2], bt)
             if disp_s in ("WedgeBegin", "WedgedHashBegin"):
                 wedge_bonds_for_stereo.append((id_to_idx[b1], id_to_idx[b2], disp_s))
+            elif disp_s == "WedgeEnd":
+                wedge_bonds_for_stereo.append((id_to_idx[b2], id_to_idx[b1], "WedgeBegin"))
+            elif disp_s == "WedgedHashEnd":
+                wedge_bonds_for_stereo.append((id_to_idx[b2], id_to_idx[b1], "WedgedHashBegin"))
 
     m_cdx = rw.GetMol()
     try:
@@ -451,7 +463,7 @@ def load_molecule(
     selection_mode: Optional[str] = None,
     spec_dict: Optional[dict] = None,
 ) -> MoleculeData:
-    spec = spec_dict if spec_dict is not None else json.load(open(spec_path, encoding="utf-8"))
+    spec = spec_dict if spec_dict is not None else json.loads(Path(spec_path).read_text(encoding="utf-8"))
     if spec_path is None:
         spec_path = Path(cdxml_path).with_suffix(".json")
     mol, lbl_to_idx = build_labeled_mol(spec)
@@ -641,12 +653,3 @@ def load_molecule(
         hmbc_selection_mode=eff_mode,
     )
 
-
-if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) < 3:
-        print("Usage: python -m hmbc_layout_engine.mol_loader <spec.json> <structure.cdxml>")
-        raise SystemExit(2)
-    md = load_molecule(Path(sys.argv[1]), Path(sys.argv[2]))
-    print(f"{md.compound_id} ({md.formula}): heavy={md.graph.number_of_nodes()}, COSY={len(md.cosy_bonds)}, raw_HMBC={len(md.raw_hmbc)}")

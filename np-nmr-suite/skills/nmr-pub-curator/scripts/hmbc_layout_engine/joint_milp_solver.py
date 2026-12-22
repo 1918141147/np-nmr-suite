@@ -80,6 +80,7 @@ class DualModeConfig:
     w_hub_out3: float = 35.0
     max_lazy_iters: int = 26
     time_limit_per_iter: float = 8.0
+    coarse_to_fine: bool = True  # v1.5.1 lossless coarse-to-fine exact lazy cuts (False = v1.5.0 fixed-tight baseline)
     fixed_edges: Optional[List[Tuple[str, str]]] = None  # v9 fixed_manual mode: route ONLY user's exact HMBC list!
 
 
@@ -747,7 +748,7 @@ def solve_joint_milp(
     rlb_list: List[float] = []
     rub_list: List[float] = []
     synced_rows = 0
-    in_exact_phase = False
+    in_exact_phase = not bool(getattr(cfg, "coarse_to_fine", True))
     prev_new_cuts = 999
     t_loop_start = time.perf_counter()
     max_total_wall = 150.0  # Emergency fuse only (normal/complex molecules finish in exact phase well below this)

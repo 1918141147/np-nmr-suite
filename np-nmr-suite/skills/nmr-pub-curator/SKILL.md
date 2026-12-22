@@ -1,20 +1,22 @@
 ---
 name: nmr-pub-curator
 description: >-
-  Publication-grade 2D NMR data curation and figure generation workflow (v1.0.0) for
-  natural products and organic small molecules. Powered by Joint MILP
-  minimal-crossing HMBC selection & layout (3x lossless acceleration) with Stage-2
-  draft-2d review and locked user-redrawn ChemDraw (.cdxml) support (0.000 pt drift,
-  --preserve-user-style native XML overlay, Kabsch 2D-to-3D PyMOL sync). Builds
-  100%-synced Excel NMR tables, ACS 1996 plain structure + COSY/HMBC CDXML/SVG/PDF,
-  PyMOL 600-dpi 3D NOESY overlays (with pure-Python fallback), native editable PPTX,
-  offline interactive 3D HTML studio, and journal-ready Word (.docx) drafts in
-  selectable "JACS风" or "JNP风" presets.
+  Publication-grade 2D NMR data curation and figure generation workflow (v1.1.0) for
+  natural products and organic small molecules. Powered by Bidirectional LSD-CEGAR
+  global CASE certification (auto-enabled when LSD 3.5.3 is installed, with seamless
+  fallback to Local Joint MILP) and minimal-crossing HMBC selection & layout (3x
+  lossless acceleration) with Stage-2 draft-2d review and locked user-redrawn
+  ChemDraw (.cdxml) support (0.000 pt drift, --preserve-user-style native XML
+  overlay, Kabsch 2D-to-3D PyMOL sync). Builds 100%-synced Excel NMR tables, ACS
+  1996 plain structure + COSY/HMBC CDXML/SVG/PDF, PyMOL 600-dpi 3D NOESY overlays
+  (with pure-Python fallback), native editable PPTX, offline interactive 3D HTML
+  studio, and journal-ready Word (.docx) drafts in selectable "JACS风" or "JNP风"
+  presets.
 ---
 
-# NP NMR Publication Curator (`nmr-pub-curator`, v1.0.0)
+# NP NMR Publication Curator (`nmr-pub-curator`, v1.1.0)
 
-Single-source publication CLI (`scripts/nmr_pub_cli.py`, zero system Python required via `uv run` with version-pinned dependencies) powered by the **Joint MILP HMBC Layout Engine (`scripts/hmbc_layout_engine/`)**, producing 100%-synced **Full-Stereo Plain Structure (`<id>_Structure.cdxml/.png`) + Excel Table 1 + ACS 1996 minimal-crossing COSY/HMBC `.cdxml` + PyMOL 600-dpi 3D NOESY `.pdf`/`.png` + Editable `.pptx` + Offline `3D_NOESY_Studio.html` + Journal `.docx`** (all intermediates tucked in `_build/`). Default style: **`JACS风`** (optional **`JNP风`**); default HMBC mode: **`auto_aesthetic`** (minimal-crossing + 100% structural pinning from full `rows[*].hmbc_all`).
+Single-source publication CLI (`scripts/nmr_pub_cli.py`, zero system Python required via `uv run` with version-pinned dependencies) powered by the **Bidirectional LSD-CEGAR + Joint MILP HMBC Layout Engine (`scripts/hmbc_layout_engine/`)** (auto-runs global LSD 3.5.3 isomer equivalence certification whenever `lsd` is installed via `LSD_BIN_DIR` or `PATH`, and gracefully falls back to Local Joint MILP with zero error when LSD is absent), producing 100%-synced **Full-Stereo Plain Structure (`<id>_Structure.cdxml/.png`) + Excel Table 1 + ACS 1996 minimal-crossing COSY/HMBC `.cdxml` + PyMOL 600-dpi 3D NOESY `.pdf`/`.png` + Editable `.pptx` + Offline `3D_NOESY_Studio.html` + Journal `.docx` (with CASE/CEGAR & blind-zone review notes)** (all intermediates tucked in `_build/`). Default style: **`JACS风`** (optional **`JNP风`**); default HMBC mode: **`auto_aesthetic`** (minimal-crossing + 100% structural pinning from full `rows[*].hmbc_all`).
 
 > **Token-Saving Rule**: Only read `references/workflow_guide.md`, `references/schema_v1.json`, or `references/journal_checklist.md` when you need to **build/fix a spec from scratch** or use advanced overrides. When a valid `*_spec.json` already exists on disk, follow the **Fast Path** below directly!
 
@@ -27,28 +29,27 @@ Single-source publication CLI (`scripts/nmr_pub_cli.py`, zero system Python requ
    uv run "<skill_dir>/scripts/nmr_pub_cli.py" draft-2d --spec "<SPEC.json>" --out-dir "<OUT_DIR>"
    ```
    Show `<id>_2D_Draft.png` and pause briefly to ask: “结构与 2D 画法 OK 吗？直接继续按默认画风出全套，还是你在 ChemDraw 里调完 `.cdxml` 后发给我锁结构出图？”
-3. **Run full pipeline in ONE command** (Joint MILP `auto_aesthetic` + locked user 2D geometry + chirality-aware matching + Kabsch 2D↔3D PyMOL alignment synced to user's 2D orientation + Excel/PPTX/HTML/Word):
+3. **Run full pipeline in ONE command** (Joint MILP / Bidirectional LSD-CEGAR `auto_aesthetic` + locked user 2D geometry + chirality-aware matching + Kabsch 2D↔3D PyMOL alignment + Excel/PPTX/HTML/Word + **auto-exported `NMR/` SI 1D+2D bundle** whenever `nmr_source_path` & Mnova are available):
    ```powershell
-   # Standard run (uses spec's structure_2d_cdxml or auto-2D, JACS风 default):
+   # Standard run (uses spec's structure_2d_cdxml or auto-2D, JACS风 default; auto-exports NMR/ when Mnova + nmr_source_path exist):
    uv run "<skill_dir>/scripts/nmr_pub_cli.py" run-all --spec "<SPEC.json>" --out-dir "<OUT_DIR>" --style JACS风
 
    # With user-redrawn ChemDraw .cdxml (0.000 pt structure lock; add --preserve-user-style for native XML overlay):
    uv run "<skill_dir>/scripts/nmr_pub_cli.py" run-all --spec "<SPEC.json>" --user-cdxml "<USER.cdxml>" --out-dir "<OUT_DIR>" --style JACS风
    ```
+   - **Auto `NMR/` SI Subfolder**: `run-all` automatically invokes `local-nmr-bridge analyze-1d` into `<OUT_DIR>/NMR/` to save a new versioned `<id>_NMR_v1.mnova` (spec-guided 1D ¹H/¹³C peak-picked/integrated/referenced + clean SI-framed 2D pages with zero 2D peak clutter), clean 1D `<id>_NMR_v1.txt`, and 300 dpi whitespace-trimmed PNGs for ALL 1D+2D pages (gracefully skipped with a note if Mnova is unavailable or GUI-locked; pass `--no-nmr-export` to skip explicitly).
    - **Natural-Language Intent Translation (NEVER dump CLI flag menus to the user — translate plain speech quietly!)**:
      - “先出 2D 草稿让我改一下画法” → `draft-2d`
      - “用我重画的 cdxml，按默认（JACS）画风出全套” → `run-all --user-cdxml <file>`
      - “保留我原图自己的画风/字体，不要改样式” → add `--preserve-user-style`
      - “换成 JNP 蓝箭头 / 黑粗 COSY” → add `--style JNP风`
      - “箭头越少越好” → add `--hmbc-mode auto_compact`; “只画我指定的箭头 / 必画某条 / 别画某条” → `--hmbc-mode fixed_manual` or `hmbc_must_include`/`hmbc_must_exclude`
+     - “不用 CEGAR / 跳过全局 LSD 认证快速出图” → add `--no-cegar` (default `--cegar auto` auto-runs Bidirectional LSD-CEGAR when LSD 3.5.3 is installed)
+     - “不需要导出 Mnova/NMR 谱图” → add `--no-nmr-export`
      - “老电脑快速预览 3D” → add `--fast-3d` (12 conformers + 300 dpi 3D; HMBC MILP stays 100% lossless exact)
      - “检查一下环境/依赖” → `uv run "<skill_dir>/scripts/nmr_pub_cli.py" doctor`
    - **Structure-Diff safety**: if the user altered chemical connectivity in `<USER.cdxml>`, CLI halts with a structured `Structure-Diff` report instead of mislabeling atoms — sync `smiles`/`spec.json` upstream before re-running.
-4. **Optional Spec-Guided SI 1D** (if requested and `nmr_source_path` is present):
-   ```powershell
-   uv run "<skill_dir>/../local-nmr-bridge/scripts/nmr_bridge.py" analyze-1d --spec "<SPEC.json>" --out-dir "<OUT_DIR>\SI_1D" --png --dpi 300
-   ```
-5. **Visually inspect `<id>_Fig1_Combined.png` once** (`read_file`) to confirm clean layout, then deliver.
+4. **Visually inspect `<id>_Fig1_Combined.png` once** (`read_file`) to confirm clean layout (and spot-check `<OUT_DIR>/NMR/` PNGs if exported), then deliver.
 
 ### Route B — Known-Compound Lean Mode (Trigger: “这是已知化合物，整理发文数据”)
 Skip PyMOL 3D NOESY, COSY/HMBC arrows, `Fig1_Combined`, `.pptx`, and HTML Studio. Deliver **ONLY** inside `<项目目录>\发文级数据整理\<id或系列名>_已知化合物整理_v<N>_<YYYY-MM-DD>\`:

@@ -1,6 +1,22 @@
 # Changelog
 
-All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`) and tagged on GitHub Releases.
+All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`, `1.1/`) and tagged on GitHub Releases.
+
+## [v1.1.0] — 2026-12-22 (Bidirectional LSD-CEGAR + Full SI 1D/2D NMR Auto-Export)
+
+### Highlights
+- **Bidirectional LSD-CEGAR Global CASE Certification (`nmr-pub-curator v1.1.0`)**:
+  - Integrated `lsd_bridge.py` (dynamic cross-platform discovery via `LSD_BIN_DIR` + Windows registry fallback, `PATH`, or `<skill>/tools/lsd/`) and `cegar_solver.py` into `hmbc_layout_engine/` (`--cegar auto|on|off`, `--no-cegar`).
+  - Automatically certifies exact constitutional-isomer equivalence between the compact drawn HMBC subset and the full experimental table when user-installed **LSD 3.5.3** is detected, and gracefully falls back to Local Joint MILP with zero errors when LSD is absent (pure MIT repo; no GPL binaries bundled).
+  - Appends a **CASE / LSD-CEGAR Global Evidence Audit** and **Proton-Deficient Blind-Zone Bond Checklist** to the Word manuscript draft review appendix; `doctor` reports live `LSD-CEGAR` status.
+  - Synchronized core geometry/ChemDraw fixes from `nmr-cegar`: formal charges (`[O+]`/`[N+]`), reversed stereobonds (`WedgeEnd`/`WedgedHashEnd`), and ChemDraw Desktop right-alignment anti-double-flip.
+- **Automatic Publication-Clean SI 1D + 2D NMR Bundle (`local-nmr-bridge v1.7.6`)**:
+  - `run-all` now automatically exports a complete SI 1D + 2D bundle into `<OUT_DIR>/NMR/` (`*_NMR_v1.mnova`, clean 1D `*_NMR_v1.txt`, and 300-dpi cropped PNGs for every 1D/2D page; gracefully skipped if MestReNova is absent or busy, `--no-nmr-export` to opt out).
+  - **¹H Engine**: rigid first-order multiplet cores (`d`/`t`/`q`/`dd` never sliced in half), broad exchangeable `OH`/`NH` (`br s`) anti-bridging, aliphatic grease (`1.255`/`0.880`) & water-side tight guards, automatic skipping of giant water-buried brackets, downfield `9–15 ppm` NH/OH/CHO anti-clipping (verified on DMSO-d₆), Style-1 multiplet peak filtering strictly inside active compound brackets, and optional `integral_overrides_1h` in `spec.json`.
+  - **¹³C Engine**: automatic `Metabonomics` auto-phasing on raw Bruker `fid` imports (fixing inverted Bruker `Imported` PH1 on wide-sweep DMSO/CDCl₃ ¹³C), flat `Whittaker` baseline keeping authentic native trace texture & classic `68%` height, spec-guided 1-to-1 carbon claiming (auto-collapsing symmetric equivalent carbons while preserving `0.02 ppm` resolved non-equivalent doublets, zero extra impurity labels), and single center solvent peak labeling (`77.2 CDCl3` / `39.5 DMSO` / `49.0 MeOD`).
+  - **Smart Referencing, DEPT Removal & 2D Cleanup**: removes DEPT-only and redundant stacked `13C+DEPT` comparison pages by default (`--include-dept` to keep); preserves user manual solvent/TMS calibration (unless `--spec` proves unreferenced Bruker shift) without duplicating manual solvent labels; applies `Whittaker` baseline exclusively to phase-sensitive 2D (`HSQC`/`NOESY`/`ROESY`/`TOCSY`, never magnitude `COSY`/`HMBC`) and `Regions2D` auto-phase on raw Bruker HSQC.
+- **Upgrade-Safe Cross-Platform Installers**:
+  - `install_windows.ps1` and `install_macos_linux.sh` now preserve any user-installed `tools/lsd/` directory across plugin upgrades; README adds a complete Windows/macOS/Linux LSD 3.5.3 download & setup guide.
 
 ## [v1.0.0] — 2026-12-20 (Initial Public Release)
 
