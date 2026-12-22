@@ -82,9 +82,9 @@ Copy-Item -Recurse -Force ".\np-nmr-suite\skills\local-nmr-bridge" "$env:USERPRO
 > **不装也能直接用！** 第三方 CASE 引擎 **LSD 3.5.3**（Jean-Marc Nuzillard, CNRS / Université de Reims）遵循 **GNU GPL** 许可证，因此本纯 **MIT** 仓库**不随仓分发其二进制或源码**。未安装 LSD 时，`run-all`（默认 `--cegar auto`）会自动零报错回退为 **Local Joint MILP**，不影响任何解谱、出图、制表或 SI 谱图功能；装好 LSD 3.5.3 后自动满血激活**双向 LSD-CEGAR 全局同分异构体等价认证**。
 
 ### 第 1 步：从官方渠道下载 LSD 3.5.3
-任选以下两个官方地址下载免费的 LSD 3.5.3：
-- 官方主页：**https://eos.univ-reims.fr/LSD/**
-- 官方 GitHub 镜像：**https://nuzillard.github.io/LSD/**
+从官方 GitHub Pages 页面下载免费的 LSD 3.5.3：
+- 官方主页（GitHub Pages）：**https://nuzillard.github.io/LSD/**
+- 官方源码仓库：**https://github.com/nuzillard/LSD**
 
 - **Windows 用户**：下载官方 Windows 预编译包，解压取出 `lsd.exe` 与 `outlsd.exe` 两个核心程序即可。
 - **macOS（M1/M2/M3/M4 & Intel）/ Linux 用户**：推荐下载官方 C 源码包（`LSD-*.tar.gz`），解压后在终端原地编译（约 3 秒；macOS 需先运行一次 `xcode-select --install`，Linux 需装有 `gcc` 与 `make`）：

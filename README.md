@@ -102,9 +102,9 @@ Copy-Item -Recurse -Force ".\np-nmr-suite\skills\local-nmr-bridge" "$env:USERPRO
 > **Not required to start!** Because **LSD 3.5.3** (Jean-Marc Nuzillard, CNRS / Université de Reims) is distributed under the **GNU GPL** license, this pure **MIT** repository does **not** bundle LSD binaries or source code. Without LSD installed, `np-nmr-suite` runs smoothly with **Local Joint MILP** (zero errors). Installing LSD 3.5.3 unlocks full **Bidirectional LSD-CEGAR** global constitutional-isomer certification automatically (`--cegar auto`).
 
 ### Step 1: Download Official LSD 3.5.3
-Download the free open-source LSD 3.5.3 package from either official source:
-- Official CNRS/Reims site: **https://eos.univ-reims.fr/LSD/**
-- Official GitHub mirror: **https://nuzillard.github.io/LSD/**
+Download the free open-source LSD 3.5.3 package from the official GitHub Pages site:
+- Official GitHub Pages: **https://nuzillard.github.io/LSD/**
+- Source repository: **https://github.com/nuzillard/LSD**
 
 - **Windows**: Download the official Windows binary archive and extract `lsd.exe` and `outlsd.exe`.
 - **macOS (Apple Silicon M1–M4 / Intel) & Linux**: Download the official LSD C source archive (`LSD-*.tar.gz`), extract it, and build native binaries (~3 seconds; macOS requires `xcode-select --install`, Linux requires `gcc` & `make`):

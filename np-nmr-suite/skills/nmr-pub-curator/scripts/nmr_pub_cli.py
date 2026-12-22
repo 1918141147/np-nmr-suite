@@ -1573,7 +1573,7 @@ def cmd_build_fig1a(
                 elif cegar_mode == "on":
                     raise SystemExit(
                         "ERROR [--cegar on]: Official LSD 3.5.3 binary ('lsd'/'lsd.exe') not found.\n"
-                        "  Install LSD 3.5.3 (https://eos.univ-reims.fr/LSD/) and set LSD_BIN_DIR or add to PATH,\n"
+                        "  Install LSD 3.5.3 (https://nuzillard.github.io/LSD/) and set LSD_BIN_DIR or add to PATH,\n"
                         "  or re-run with --cegar auto / --no-cegar to use Local Joint MILP."
                     )
                 else:
