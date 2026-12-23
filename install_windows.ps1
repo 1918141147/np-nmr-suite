@@ -1,9 +1,9 @@
-﻿# NP NMR Suite v1.1.0 - Windows 一键安装与环境体检脚本（免系统 Python · 双向 LSD-CEGAR + SI 1D/2D NMR）
+﻿# NP NMR Suite v1.1.1 - Windows 一键安装与环境体检脚本（免系统 Python · 双向 LSD-CEGAR + SI 1D/2D NMR）
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 Write-Host "========================================================================" -ForegroundColor Cyan
-Write-Host "  NP NMR Suite v1.1.0 一键安装与环境体检（免系统 Python · 双向 LSD-CEGAR）" -ForegroundColor Cyan
+Write-Host "  NP NMR Suite v1.1.1 一键安装与环境体检（免系统 Python · 双向 LSD-CEGAR）" -ForegroundColor Cyan
 Write-Host "========================================================================" -ForegroundColor Cyan
 Write-Host ""
 

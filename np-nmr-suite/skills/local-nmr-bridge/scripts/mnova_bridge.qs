@@ -17,7 +17,7 @@
 //                        (hidden title & 1D Y-axis, 3/4 13C height, no J-box clutter, 1D NMR text)
 
 var NMRBridge = {};
-NMRBridge.version = "1.7.6";
+NMRBridge.version = "1.7.7";
 
 NMRBridge.text = function (v) {
     return (v === undefined || v === null) ? "" : String(v);
@@ -1647,13 +1647,21 @@ NMRBridge.actionAnalyze1D = function (req) {
         var specCarbons = (req.spec_carbons && req.spec_carbons.length) ? req.spec_carbons : null;
         var specIntOverrides = (req.spec_integral_overrides && req.spec_integral_overrides.length) ? req.spec_integral_overrides : null;
         var minSpecC = null;
+        var maxProtSpecC = null;
         if (specCarbons) {
             var cVals = [];
+            var protCVals = [];
             for (var sck = 0; sck < specCarbons.length; sck++) {
-                var sv = (typeof specCarbons[sck] === "number") ? specCarbons[sck] : Number(specCarbons[sck].dC);
-                if (isFinite(sv)) { cVals.push(sv); }
+                var scObj0 = specCarbons[sck];
+                var sv = (typeof scObj0 === "number") ? scObj0 : Number(scObj0.dC);
+                if (isFinite(sv)) {
+                    cVals.push(sv);
+                    var ct0 = (typeof scObj0 === "object" && scObj0 && scObj0.ctype) ? String(scObj0.ctype).toUpperCase() : "";
+                    if (ct0 && ct0 !== "C") { protCVals.push(sv); }
+                }
             }
             if (cVals.length) { minSpecC = Math.min.apply(null, cVals); }
+            if (protCVals.length) { maxProtSpecC = Math.max.apply(null, protCVals); }
         }
 
         // Remove DEPT-only pages AND redundant stacked (13C + DEPT) comparison pages when a clean standalone 13C page already exists
@@ -1717,7 +1725,9 @@ NMRBridge.actionAnalyze1D = function (req) {
         var processed = [];
         var processed2D = [];
         var processedPages = [];
-        var docRanges = { h: null, c: null };
+        var docRanges = { h: null, c: null, c_hsqc: null };
+        var clean1HSpec = null;
+        var clean13CSpec = null;
 
         function isNearSpecProton(delta, tolPpm) {
             if (!specProtons) { return false; }
@@ -1725,6 +1735,31 @@ NMRBridge.actionAnalyze1D = function (req) {
                 if (Math.abs(delta - specProtons[spk].center_ppm) <= tolPpm) { return true; }
             }
             return false;
+        }
+
+        function isNearSpecCarbon(delta, tolPpm) {
+            if (!specCarbons) { return false; }
+            for (var sck2 = 0; sck2 < specCarbons.length; sck2++) {
+                var sv2 = (typeof specCarbons[sck2] === "number") ? specCarbons[sck2] : Number(specCarbons[sck2].dC);
+                if (isFinite(sv2) && Math.abs(delta - sv2) <= tolPpm) { return true; }
+            }
+            return false;
+        }
+
+        function countCompoundPeaks(spObj, nucStr, solvStr) {
+            var pks = spObj.peaks();
+            if (!pks || !pks.count) { return 0; }
+            var cntC = 0;
+            for (var k = 0; k < pks.count; k++) {
+                var po = new Peak(pks.at(k));
+                var ptn = NMRBridge.peakTypeName(po.type);
+                var pd = po.delta(1);
+                if (ptn === "Compound") {
+                    if (nucStr === "13C" && NMRBridge.isSolvent13CPeak(pd, solvStr)) { continue; }
+                    cntC++;
+                }
+            }
+            return cntC;
         }
 
         function classify2DTag(sp2) {
@@ -1807,8 +1842,23 @@ NMRBridge.actionAnalyze1D = function (req) {
                 var doPeaks = forceReanalyze || doAutoRef || (existingPeaks === 0) || incomplete1HPeaks;
                 var doAutoInts = (nuc === "1H") && (!useSpecGuided1H) && (forceReanalyze || (existingInts === 0));
 
-                // Clear old peaks/integrals before forced/re-referenced analysis to prevent stale/duplicate labels
+                // Snapshot existing peaks before forced/re-referenced analysis so dilute spectra can never lose peaks
+                var origPeaksBackup = null;
+                var origCompCount = 0;
                 if (doPeaks && existingPeaks > 0) {
+                    try {
+                        var oldPksList = spec.peaks();
+                        origPeaksBackup = new Peaks();
+                        for (var opi = 0; opi < oldPksList.count; opi++) {
+                            var opk = new Peak(oldPksList.at(opi));
+                            origPeaksBackup.append(opk);
+                            if (NMRBridge.peakTypeName(opk.type) === "Compound") {
+                                if (!(nuc === "13C" && NMRBridge.isSolvent13CPeak(opk.delta(1), solvName))) {
+                                    origCompCount++;
+                                }
+                            }
+                        }
+                    } catch (eBak) { origPeaksBackup = null; }
                     try { spec.setPeaks(new Peaks()); } catch (ecp) {}
                 }
                 if (doAutoInts && existingInts > 0) {
@@ -1851,6 +1901,67 @@ NMRBridge.actionAnalyze1D = function (req) {
                     spec.update();
                 }
 
+                // Dilute-sample GSD sensitivity rescue: saved .mnova files often carry coarse PP.NoiseFactor=10,
+                // which misses compound carbons or weaker aliphatic 1H multiplets when solvent/HOD/TMS is huge.
+                if (doPeaks) {
+                    var gsdCompNow = countCompoundPeaks(spec, nuc, solvName);
+                    var minExpectedComp = (nuc === "13C" && specCarbons)
+                        ? Math.max(3, Math.floor(specCarbons.length * 0.40))
+                        : ((nuc === "1H" && specProtons) ? Math.max(4, Math.floor(specProtons.length * 0.40)) : 1);
+                    var specCovLow = false;
+                    if (nuc === "1H" && specProtons) {
+                        var pksCovH = spec.peaks();
+                        var totHSpec = 0, hitHSpec = 0;
+                        for (var shi = 0; shi < specProtons.length; shi++) {
+                            if (specProtons[shi].exchangeable) { continue; }
+                            totHSpec++;
+                            var tPpmH = specProtons[shi].center_ppm;
+                            if (pksCovH) {
+                                for (var phi = 0; phi < pksCovH.count; phi++) {
+                                    var pkH = new Peak(pksCovH.at(phi));
+                                    if (Math.abs(pkH.delta(1) - tPpmH) <= 0.06) { hitHSpec++; break; }
+                                }
+                            }
+                        }
+                        if (totHSpec >= 4 && hitHSpec < Math.ceil(totHSpec * 0.75)) { specCovLow = true; }
+                    } else if (nuc === "13C" && specCarbons) {
+                        var pksCovC = spec.peaks();
+                        var totCSpec = 0, hitCSpec = 0;
+                        for (var sci2 = 0; sci2 < specCarbons.length; sci2++) {
+                            var tDc2c = (typeof specCarbons[sci2] === "number") ? specCarbons[sci2] : Number(specCarbons[sci2].dC);
+                            if (!isFinite(tDc2c) || NMRBridge.isSolvent13CPeak(tDc2c, solvName)) { continue; }
+                            totCSpec++;
+                            if (pksCovC) {
+                                for (var pci = 0; pci < pksCovC.count; pci++) {
+                                    var pkC = new Peak(pksCovC.at(pci));
+                                    if (Math.abs(pkC.delta(1) - tDc2c) <= 0.35) { hitCSpec++; break; }
+                                }
+                            }
+                        }
+                        if (totCSpec >= 4 && hitCSpec < Math.ceil(totCSpec * 0.70)) { specCovLow = true; }
+                    }
+                    if (gsdCompNow < minExpectedComp || specCovLow) {
+                        try {
+                            var prSens = new NMRProcessing(spec.proc);
+                            prSens.setParameter("PP.Method", "GSD");
+                            prSens.setParameter("PP.Sensitivity", 1);
+                            prSens.setParameter("PP.NoiseFactor", nuc === "13C" ? 3.0 : 3.5);
+                            prSens.setParameter("PP.AutoClassify", true);
+                            prSens.setParameter("PP.Apply", true);
+                            spec.process(prSens);
+                            spec.update();
+                            gsdCompNow = countCompoundPeaks(spec, nuc, solvName);
+                        } catch (eSens) {}
+                    }
+                    // Last-resort safeguard: if GSD still found fewer compound peaks than original .mnova and no ref shift occurred, restore backup
+                    if (gsdCompNow < origCompCount && !doAutoRef && origPeaksBackup && origPeaksBackup.count > 0) {
+                        try {
+                            spec.setPeaks(origPeaksBackup);
+                            spec.update();
+                        } catch (eRest) {}
+                    }
+                }
+
                 // Clean up noisy Artifact / false H2O / duplicate solvent / PDMS 1.0 ppm / GSD-shoulder peaks for crisp SI appearance
                 var rawPeaks = spec.peaks();
                 var maxCompInt = 0, pi, pkObj, pType;
@@ -1866,6 +1977,8 @@ NMRBridge.actionAnalyze1D = function (req) {
                         if (pType === "Compound") {
                             // Drop TMS/PDMS silicone grease (<2.0 ppm) on 13C when spec has no carbon below 5 ppm
                             if (nuc === "13C" && minSpecC !== null && minSpecC > 5.0 && pkDelta < 2.0) { continue; }
+                            // Drop TMS (0.00 ppm) on 1H unless explicitly assigned (prevents giant TMS from poisoning maxCompInt!)
+                            if (nuc === "1H" && Math.abs(pkDelta) <= 0.05 && !isNearSpecProton(pkDelta, 0.05)) { continue; }
                             // Drop stray blue Compound duplicate sitting right on residual 1H solvent unless explicitly assigned in spec
                             if (nuc === "1H" && solvRefH !== null && Math.abs(pkDelta - solvRefH) <= 0.025 && !isNearSpecProton(pkDelta, 0.03)) { continue; }
                             if (pkObj.intensity > maxCompInt) { maxCompInt = pkObj.intensity; }
@@ -1893,6 +2006,19 @@ NMRBridge.actionAnalyze1D = function (req) {
                                 }
                             }
                         } else {
+                            // Rescue genuine 13C/1H compound peaks falsely auto-tagged as Impurity/Artifact by Mnova
+                            if (nuc === "13C" && specCarbons && !NMRBridge.isSolvent13CPeak(pkDelta, solvName) && isNearSpecCarbon(pkDelta, 0.15)) {
+                                try { pkObj.type = Peak.Compound; } catch (etpc) {}
+                                if (pkObj.intensity > maxCompInt) { maxCompInt = pkObj.intensity; }
+                                compCandidates.push({ pk: pkObj, delta: pkDelta, inten: pkObj.intensity });
+                                continue;
+                            }
+                            if (nuc === "1H" && useSpecGuided1H && isNearSpecProton(pkDelta, 0.05) && Math.abs(pkDelta) > 0.05) {
+                                try { pkObj.type = Peak.Compound; } catch (etph) {}
+                                if (pkObj.intensity > maxCompInt) { maxCompInt = pkObj.intensity; }
+                                compCandidates.push({ pk: pkObj, delta: pkDelta, inten: pkObj.intensity });
+                                continue;
+                            }
                             if (dropArtifacts && pType === "Artifact") { continue; }
                             if (dropImpurities && (pType === "Impurity" || pType === "CS_Ref")) { continue; }
                             otherKept.push(pkObj);
@@ -1920,10 +2046,10 @@ NMRBridge.actionAnalyze1D = function (req) {
                     var useSpecGuided13C = (nuc === "13C") && Boolean(specCarbons);
                     for (pi = 0; pi < compCandidates.length; pi++) {
                         var cand = compCandidates[pi];
-                        // In spec-guided 13C mode, keep even faint real quaternary carbons in candidate pool until spec matching!
+                        // In spec-guided 13C/1H mode, skip global maxCompInt cutoff (per-region Style-1 handles 1H and 1-to-1 matching handles 13C!)
                         // In blind 1H mode (e.g. DMSO-d6), allow gentler threshold (0.003) for broad downfield NH/OH/CHO (>=8.0 ppm).
                         var effMinRel = (nuc === "1H" && !useSpecGuided1H && cand.delta >= 8.0) ? Math.min(minRelPeak, 0.003) : minRelPeak;
-                        if (doPeaks && !useSpecGuided13C && maxCompInt > 0 && cand.inten < maxCompInt * effMinRel) { continue; }
+                        if (doPeaks && !useSpecGuided13C && !useSpecGuided1H && maxCompInt > 0 && cand.inten < maxCompInt * effMinRel) { continue; }
                         var isDupShoulder = false;
                         if (doPeaks) {
                             for (var ki2 = 0; ki2 < keptComp.length; ki2++) {
@@ -2096,11 +2222,26 @@ NMRBridge.actionAnalyze1D = function (req) {
                             bk.sort(function (a, b) { return b.inten - a.inten; });
                             if (actRegs[rbi].is_singlet_only) {
                                 clean1HPeaks.append(bk[0].pk);
-                            } else {
+                            } else if (bk.length <= 4) {
                                 var rMaxI = bk[0].inten;
                                 for (var bki = 0; bki < bk.length; bki++) {
                                     if (bk[bki].inten >= rMaxI * 0.14) {
                                         clean1HPeaks.append(bk[bki].pk);
+                                    }
+                                }
+                            } else {
+                                // Complex/overlapped multiplet (>4 lines): keep up to 3-4 cleanest resolved apices to prevent SI label collision
+                                var rMaxI2 = bk[0].inten;
+                                var regPicked = [];
+                                for (var bki2 = 0; bki2 < bk.length && regPicked.length < 4; bki2++) {
+                                    if (bk[bki2].inten < rMaxI2 * 0.25) { break; }
+                                    var tooCloseM = false;
+                                    for (var rpi = 0; rpi < regPicked.length; rpi++) {
+                                        if (Math.abs(bk[bki2].delta - regPicked[rpi].delta) < 0.006) { tooCloseM = true; break; }
+                                    }
+                                    if (!tooCloseM) {
+                                        regPicked.push(bk[bki2]);
+                                        clean1HPeaks.append(bk[bki2].pk);
                                     }
                                 }
                             }
@@ -2179,9 +2320,10 @@ NMRBridge.actionAnalyze1D = function (req) {
                 try { spec.setProperty("multiplets.integral.curve.show", showMultiplets); } catch (e4) {}
                 try { spec.setProperty("multiplets.integral.label.show", showMultiplets); } catch (e5) {}
 
-                // Compute smart SI ppm window + adaptive SNR-balanced 13C vertical zoom
+                // Compute smart SI ppm window + adaptive SNR-balanced 1D vertical zoom
                 var finalPeaks = spec.peaks();
-                var compShifts = [], typeCounts = {}, maxComp13CInt = 0;
+                var compShifts = [], typeCounts = {}, maxComp13CInt = 0, maxComp1HInt = 0;
+                var solvRef1HZoom = (nuc === "1H") ? NMRBridge.solventRef(solvName, "1H") : null;
                 if (finalPeaks) {
                     for (pi = 0; pi < finalPeaks.count; pi++) {
                         pkObj = new Peak(finalPeaks.at(pi));
@@ -2192,9 +2334,32 @@ NMRBridge.actionAnalyze1D = function (req) {
                             compShifts.push(dVal);
                             if (nuc === "13C" && !NMRBridge.isSolvent13CPeak(dVal, solvName) && dVal > 2.0 && pkObj.intensity > maxComp13CInt) {
                                 maxComp13CInt = pkObj.intensity;
+                            } else if (nuc === "1H") {
+                                var nearSolvH = (solvRef1HZoom !== null && Math.abs(dVal - solvRef1HZoom) <= 0.08);
+                                if (!nearSolvH && dVal > 0.2 && pkObj.intensity > maxComp1HInt) {
+                                    maxComp1HInt = pkObj.intensity;
+                                }
                             }
                         }
                     }
+                }
+                // Ironclad 13C fallback: if no Compound peaks survived, measure true peak height directly from spec.real() at non-solvent specCarbons
+                if (nuc === "13C" && maxComp13CInt <= 0 && specCarbons) {
+                    try {
+                        var nPts13 = spec.count();
+                        for (var fci = 0; fci < specCarbons.length; fci++) {
+                            var fdc = (typeof specCarbons[fci] === "number") ? specCarbons[fci] : Number(specCarbons[fci].dC);
+                            if (!isFinite(fdc) || fdc <= 2.0 || NMRBridge.isSolvent13CPeak(fdc, solvName)) { continue; }
+                            var pLo13 = Math.round(spec.unitsToUnits("ppm", "pt", fdc + 0.25, 1));
+                            var pHi13 = Math.round(spec.unitsToUnits("ppm", "pt", fdc - 0.25, 1));
+                            var i0 = Math.max(0, Math.min(nPts13 - 1, Math.min(pLo13, pHi13)));
+                            var i1 = Math.max(0, Math.min(nPts13 - 1, Math.max(pLo13, pHi13)));
+                            for (var ii13 = i0; ii13 <= i1; ii13++) {
+                                var rv13 = spec.real(ii13);
+                                if (rv13 > maxComp13CInt) { maxComp13CInt = rv13; }
+                            }
+                        }
+                    } catch (eFb13) {}
                 }
                 var maxCompShift = compShifts.length ? Math.max.apply(null, compShifts) : (nuc === "1H" ? 8.5 : 200.0);
                 if (nuc === "1H" && specProtons) {
@@ -2222,12 +2387,20 @@ NMRBridge.actionAnalyze1D = function (req) {
                     var baseHiH = Math.max(8.5, Math.ceil((maxCompShift + 0.7) * 2.0) / 2.0);
                     zLow = range1H ? Math.min(range1H[0], range1H[1]) : -0.3;
                     zHigh = range1H ? Math.max(range1H[0], range1H[1]) : (baseHiH + 0.25);
-                    if (!docRanges.h) { docRanges.h = { lo: -0.2, hi: baseHiH }; }
+                    if (!docRanges.h) {
+                        docRanges.h = range1H ? { lo: zLow, hi: zHigh } : { lo: -0.2, hi: baseHiH };
+                    }
                 } else {
                     var baseHiC = Math.min(230.0, Math.max(150.0, Math.ceil((maxCompShift + 12.0) / 10.0) * 10.0));
                     zLow = range13C ? Math.min(range13C[0], range13C[1]) : -5.0;
                     zHigh = range13C ? Math.max(range13C[0], range13C[1]) : (baseHiC + 5.0);
-                    if (!docRanges.c) { docRanges.c = { lo: -2.0, hi: baseHiC }; }
+                    if (!docRanges.c) {
+                        docRanges.c = range13C ? { lo: zLow, hi: zHigh } : { lo: -2.0, hi: baseHiC };
+                    }
+                    if (!docRanges.c_hsqc && maxProtSpecC !== null) {
+                        var hsqcHiC = Math.min(docRanges.c.hi, Math.ceil((maxProtSpecC + 14.0) / 10.0) * 10.0);
+                        docRanges.c_hsqc = { lo: Math.max(-2.0, docRanges.c.lo), hi: Math.max(80.0, hsqcHiC) };
+                    }
                 }
                 try { spec.horzZoom(zLow, zHigh); } catch (ez) {}
                 var c13Metrics = null;
@@ -2254,10 +2427,33 @@ NMRBridge.actionAnalyze1D = function (req) {
                     } catch (evc) {
                         try { spec.fitToHighestCompound(); } catch (ef) {}
                     }
+                } else if (nuc === "1H" && maxComp1HInt > 0) {
+                    // Measure true 1H global maximum directly from spec.real() (avoids relying on undocumented properties)
+                    var maxAll1H = maxComp1HInt;
+                    try {
+                        var nPts1H = spec.count();
+                        var st1H = Math.max(1, Math.floor(nPts1H / 8192));
+                        for (var k1h = 0; k1h < nPts1H; k1h += st1H) {
+                            var v1h = spec.real(k1h);
+                            if (v1h > maxAll1H) { maxAll1H = v1h; }
+                        }
+                    } catch (em1h) {}
+                    if (maxAll1H > maxComp1HInt * 2.2) {
+                        // Dilute 1H with giant HOD/solvent/MeOH: scale compound signals cleanly to ~72% height
+                        try {
+                            spec.vertZoom(-maxComp1HInt * 0.05, maxComp1HInt / 0.72);
+                        } catch (evh) {
+                            try { spec.fitToHighestCompound(); } catch (efh) {}
+                        }
+                    } else {
+                        try { spec.fitToHighestCompound(); } catch (ef1h) { try { spec.fitToHeight(); } catch (ef2h) {} }
+                    }
                 } else {
                     try { spec.fitToHighestCompound(); } catch (ef1) { try { spec.fitToHeight(); } catch (ef2) {} }
                 }
                 spec.update();
+                if (nuc === "1H" && !clean1HSpec) { clean1HSpec = spec; }
+                if (nuc === "13C" && !NMRBridge.isDept1D(spec) && !clean13CSpec) { clean13CSpec = spec; }
 
                 // Collect compact summary for this 1D spectrum
                 var finalInts = spec.integrals();
@@ -2353,8 +2549,37 @@ NMRBridge.actionAnalyze1D = function (req) {
                         }
                     } catch (epc2) {}
                     if (hideTitle) { try { sp2.setProperty("title.visible", false); } catch (et2) {} }
+                    // Normalize anomalously fat/crushed 2D contours (e.g., lineWidth=2.5, scaling=1.02) to crisp SI publication style
+                    try {
+                        var curLw2 = Number(sp2.getProperty("contours.lineWidth"));
+                        if (!isFinite(curLw2) || curLw2 > 1.0) {
+                            sp2.setProperty("contours.lineWidth", 0.65);
+                        }
+                        var curSc2 = Number(sp2.getProperty("contours.scaling"));
+                        if (!isFinite(curSc2) || curSc2 < 1.15) {
+                            sp2.setProperty("contours.scaling", 1.38);
+                        }
+                    } catch (ecnt2) {}
+
                     var nucY = NMRBridge.text(NMRBridge.safe(function () { return sp2.nucleus(1, false); }, [], "n1")).toUpperCase();
                     var nucX = NMRBridge.text(NMRBridge.safe(function () { return sp2.nucleus(2, false); }, [], "n2")).toUpperCase();
+                    // Link clean external 1D spectra as F2/F1 traces (replaces jagged internal 2D noise projections!)
+                    var tracesLinked = false;
+                    try {
+                        if (nucX.indexOf("1H") >= 0 && clean1HSpec) {
+                            sp2.setTrace(2, clean1HSpec);
+                            tracesLinked = true;
+                        }
+                        if (nucY.indexOf("13C") >= 0 && clean13CSpec) {
+                            sp2.setTrace(1, clean13CSpec);
+                            tracesLinked = true;
+                        } else if (nucY.indexOf("1H") >= 0 && clean1HSpec) {
+                            sp2.setTrace(1, clean1HSpec);
+                            tracesLinked = true;
+                        }
+                        if (tracesLinked) { sp2.updateTraces(); }
+                    } catch (etr2) {}
+
                     var full2 = null;
                     try { full2 = sp2.getFullScaleLimits(); } catch (ef2) {}
 
@@ -2370,8 +2595,12 @@ NMRBridge.actionAnalyze1D = function (req) {
                     }
                     if (nucY.indexOf("1H") >= 0 && docRanges.h) {
                         yLo = docRanges.h.lo; yHi = docRanges.h.hi;
-                    } else if (nucY.indexOf("13C") >= 0 && docRanges.c) {
-                        yLo = docRanges.c.lo; yHi = docRanges.c.hi;
+                    } else if (nucY.indexOf("13C") >= 0) {
+                        if (tag2 === "HSQC" && docRanges.c_hsqc) {
+                            yLo = docRanges.c_hsqc.lo; yHi = docRanges.c_hsqc.hi;
+                        } else if (docRanges.c) {
+                            yLo = docRanges.c.lo; yHi = docRanges.c.hi;
+                        }
                     }
 
                     try { sp2.horzZoom(xLo, xHi); } catch (ex2) {}
@@ -2388,6 +2617,7 @@ NMRBridge.actionAnalyze1D = function (req) {
                         nuc_f2: nucX,
                         nuc_f1: nucY,
                         bc_applied: bc2dApplied,
+                        traces_linked: tracesLinked,
                         zoom_f2: [xLo, xHi],
                         zoom_f1: [yLo, yHi]
                     });

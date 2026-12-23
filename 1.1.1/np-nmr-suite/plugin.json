@@ -1,0 +1,12 @@
+{
+  "name": "np-nmr-suite",
+  "displayName": "NP NMR Suite",
+  "version": "1.1.1",
+  "description": "End-to-end natural-product NMR elucidation, spec-guided SI 1D processing, and Bidirectional LSD-CEGAR + Joint MILP publication curation suite (v1.1.1, zero-Python-setup via uv with version-pinned deps): dual-engine Mnova + pure-Python Bruker NUS 2D reader, valley-split SI 1D peak-picking/integration (300 dpi PNG + clean 1D NMR text), Stage-2 draft-2d + locked user-redrawn ChemDraw (.cdxml, 0.000 pt drift, --preserve-user-style), optional Bidirectional LSD-CEGAR global CASE certification (auto-enabled when LSD 3.5.3 is installed, graceful fallback to Local Joint MILP), lossless 3x accelerated Joint MILP minimal-crossing HMBC engine, Kabsch 2D-to-3D PyMOL 600-dpi NOESY (with pure-Python fallback & --fast-3d), editable PPTX, offline 3D Studio HTML, JACS风/JNP风 Excel/Word tables, and built-in doctor environment check.",
+  "suggestedPrompts": [
+    "解二维：分析这个文件夹里的 Bruker 或 .mnova 谱图，确认结构并输出含全量 hmbc_all 的单源 spec.json",
+    "先出 2D 草稿让我用 ChemDraw 调一下画法，再用锁结构最少交叉模式生成 JACS风/JNP风 全套发表文件",
+    "发文级别整理：读取已验证的 spec.json，一键生成 MILP 最少交叉 HMBC 图 + 3D NOESY + Excel/PPT/HTML/Word",
+    "用这个 spec.json 给 1D 氢碳谱做归属指导型标峰积分，输出新版 SI .mnova、纯 1D 文本和 300 dpi 高清图"
+  ]
+}

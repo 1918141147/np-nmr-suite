@@ -13,7 +13,7 @@
 #     "lxml>=4.9,<6",
 # ]
 # ///
-"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.1.0).
+"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.1.1).
 
 Subcommands:
     doctor          Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health
@@ -1573,7 +1573,7 @@ def cmd_build_fig1a(
                 elif cegar_mode == "on":
                     raise SystemExit(
                         "ERROR [--cegar on]: Official LSD 3.5.3 binary ('lsd'/'lsd.exe') not found.\n"
-                        "  Install LSD 3.5.3 (https://nuzillard.github.io/LSD/) and set LSD_BIN_DIR or add to PATH,\n"
+                        "  Install LSD 3.5.3 (https://eos.univ-reims.fr/LSD/) and set LSD_BIN_DIR or add to PATH,\n"
                         "  or re-run with --cegar auto / --no-cegar to use Local Joint MILP."
                     )
                 else:
@@ -2220,7 +2220,11 @@ def fallback_python_3d_render(mol_h, atom_names, keep_hs, R_cam, pymol_colors, p
 
 
 def resolve_noesy_3d_atoms(spec: dict, mol_h: Chem.Mol, atom_names: list[str], jnp_to_3d_heavy: dict[str, int], n_beta: np.ndarray) -> tuple[list[dict], list[str]]:
-    """Map every fig1b_noesy entry to concrete MOL2 H atom names + selective keep_hs list."""
+    """Map every fig1b_noesy entry to concrete MOL2 H atom names + selective keep_hs list.
+
+    Enforces consistent 1-to-1 bijection for diastereotopic CH2 pairs (e.g. H-10a / H-10b)
+    when h1_face/h2_face are omitted, preventing duplicate arrows on the same 3D H atom.
+    """
     conf = mol_h.GetConformer()
     pos3 = lambda i: np.array([conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z])
     name_to_idx = {nm: i for i, nm in enumerate(atom_names)}
@@ -2244,14 +2248,81 @@ def resolve_noesy_3d_atoms(spec: dict, mol_h: Chem.Mol, atom_names: list[str], j
             if face.lower() in ("beta", "up"): return [projs[-1][1]]
         return hs
 
+    # Pre-pass: globally resolve 1-to-1 bijection for any CH2 (2 H atoms) carrying 2 distinct H labels (e.g. H-10a, H-10b)
+    ch2_labels: dict[str, list[str]] = {}
+    ch2_face_lock: dict[tuple[str, str], int] = {}
+    for item in spec["fig1b_noesy"]:
+        for a_key, h_key, f_key in (("atom1", "h1", "h1_face"), ("atom2", "h2", "h2_face")):
+            albl = item[a_key]
+            hlbl = item[h_key]
+            face = item.get(f_key)
+            all_hs = h_candidates(albl, None)
+            if len(all_hs) == 2:
+                lbls = ch2_labels.setdefault(albl, [])
+                if hlbl not in lbls:
+                    lbls.append(hlbl)
+                if face:
+                    fc = h_candidates(albl, face)
+                    if len(fc) == 1:
+                        ch2_face_lock[(albl, hlbl)] = fc[0]
+
+    ch2_resolved: dict[tuple[str, str], int] = dict(ch2_face_lock)
+    for albl, lbls in ch2_labels.items():
+        if len(lbls) != 2:
+            continue
+        hs = h_candidates(albl, None)
+        l0, l1 = lbls[0], lbls[1]
+        # If one of the two labels is face-locked, assign the remaining H to the sibling label
+        if (albl, l0) in ch2_resolved and (albl, l1) not in ch2_resolved:
+            other_h = hs[1] if ch2_resolved[(albl, l0)] == hs[0] else hs[0]
+            ch2_resolved[(albl, l1)] = other_h
+            continue
+        if (albl, l1) in ch2_resolved and (albl, l0) not in ch2_resolved:
+            other_h = hs[1] if ch2_resolved[(albl, l1)] == hs[0] else hs[0]
+            ch2_resolved[(albl, l0)] = other_h
+            continue
+        if (albl, l0) in ch2_resolved and (albl, l1) in ch2_resolved:
+            continue
+
+        # Neither label face-locked: evaluate both 1-to-1 bijections by total 3D distance across all entries touching l0/l1
+        def _bijection_cost(h_for_l0: int, h_for_l1: int) -> float:
+            total = 0.0
+            for it in spec["fig1b_noesy"]:
+                if it["atom1"] == albl and it["h1"] in (l0, l1):
+                    hi = h_for_l0 if it["h1"] == l0 else h_for_l1
+                    oc = [ch2_resolved[(it["atom2"], it["h2"])]] if (it["atom2"], it["h2"]) in ch2_resolved else h_candidates(it["atom2"], it.get("h2_face"))
+                    total += min(float(np.linalg.norm(pos3(hi) - pos3(j))) for j in oc)
+                if it["atom2"] == albl and it["h2"] in (l0, l1):
+                    hi = h_for_l0 if it["h2"] == l0 else h_for_l1
+                    oc = [ch2_resolved[(it["atom1"], it["h1"])]] if (it["atom1"], it["h1"]) in ch2_resolved else h_candidates(it["atom1"], it.get("h1_face"))
+                    total += min(float(np.linalg.norm(pos3(hi) - pos3(j))) for j in oc)
+            return total
+
+        cost_a = _bijection_cost(hs[0], hs[1])
+        cost_b = _bijection_cost(hs[1], hs[0])
+        if cost_a <= cost_b:
+            ch2_resolved[(albl, l0)] = hs[0]
+            ch2_resolved[(albl, l1)] = hs[1]
+        else:
+            ch2_resolved[(albl, l0)] = hs[1]
+            ch2_resolved[(albl, l1)] = hs[0]
+
     resolved = []
     keep_hs = set()
+    seen_pairs: set[frozenset[int]] = set()
     for item in spec["fig1b_noesy"]:
-        c1 = h_candidates(item["atom1"], item.get("h1_face"))
-        c2 = h_candidates(item["atom2"], item.get("h2_face"))
+        k1 = (item["atom1"], item["h1"])
+        k2 = (item["atom2"], item["h2"])
+        c1 = [ch2_resolved[k1]] if k1 in ch2_resolved else h_candidates(item["atom1"], item.get("h1_face"))
+        c2 = [ch2_resolved[k2]] if k2 in ch2_resolved else h_candidates(item["atom2"], item.get("h2_face"))
         # Pick shortest 3D pair (especially for methyl CH3 groups!)
         best_pair = min(((np.linalg.norm(pos3(i) - pos3(j)), i, j) for i in c1 for j in c2), key=lambda x: x[0])
         d_calc, i1, i2 = best_pair
+        pair_key = frozenset((i1, i2))
+        if pair_key in seen_pairs:
+            print(f"[render-3d] Note: skipped duplicate 3D NOESY arrow on identical atom pair {item['h1']}<->{item['h2']} ({atom_names[i1]}<->{atom_names[i2]})")
+            continue
+        seen_pairs.add(pair_key)
         # Keep all 3 H's of a participating methyl so CH3 looks chemically natural!
         for hi in (c1 if len(c1) == 3 else [i1]): keep_hs.add(atom_names[hi])
         for hi in (c2 if len(c2) == 3 else [i2]): keep_hs.add(atom_names[hi])
@@ -4756,7 +4827,7 @@ def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
 
     lsd_exe, outlsd_exe = find_lsd_binaries() if HAS_LSD_CEGAR_ENGINE else (None, None)
     report = {
-        "cli_version": "1.1.0",
+        "cli_version": "1.1.1",
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "python": platform.python_version(),
         "uv": uv_path or "not_found",
@@ -4773,7 +4844,7 @@ def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
-    print("=== NP NMR Suite v1.1.0 Environment Doctor ===")
+    print("=== NP NMR Suite v1.1.1 Environment Doctor ===")
     print(f"  OS / Arch       : {report['os']}")
     print(f"  Python / uv     : {report['python']} | uv={report['uv']}")
     print(f"  MILP Engine     : {'OK' if HAS_HMBC_MILP_ENGINE else 'MISSING'} | SciPy HiGHS={'OK' if highs_ok else 'FAIL'} ({highs_ms} ms)")
@@ -4880,7 +4951,7 @@ def cmd_export_nmr_bundle(spec: dict, spec_path: Path, out_dir: Path, dpi: int =
 
 
 def main():
-    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.1.0 (Bidirectional LSD-CEGAR + Joint MILP + JACS风 & JNP风)")
+    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.1.1 (Bidirectional LSD-CEGAR + Joint MILP + JACS风 & JNP风)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_doc = sub.add_parser("doctor", help="Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health")
     p_doc.add_argument("--check-pymol", action="store_true", help="Actively test PyMOL wheel availability")

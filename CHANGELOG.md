@@ -1,6 +1,18 @@
 # Changelog
 
-All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`, `1.1/`) and tagged on GitHub Releases.
+All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`, `1.1/`, `1.1.1/`) and tagged on GitHub Releases.
+
+## [v1.1.1] — 2026-12-23 (Dilute-Sample SI 1D/2D Hardening + Diastereotopic CH₂ 3D NOESY Bijection)
+
+### Bug Fixes & Hardening
+- **Dilute-Sample 1D ¹³C/¹H Peak Recovery & Scaling (`local-nmr-bridge v1.7.7`)**:
+  - Added pre-backup and adaptive GSD sensitivity rescue (`PP.Sensitivity=1`, `PP.NoiseFactor=3.0` for ¹³C / `3.5` for ¹H) triggered whenever forced re-analysis drops below expected compound count or spec coverage (`<75%` ¹H / `<70%` ¹³C), eliminating blank/flattened ¹³C spectra when saved `.mnova` files carry coarse `NoiseFactor=10` thresholds on trace samples (`CD3OD`/solvent >100× analyte).
+  - Rescues genuine ¹³C and ¹H compound peaks falsely auto-tagged as `Impurity`/`Artifact` by MestReNova when matching `spec` assignments (`±0.15 ppm` ¹³C / `±0.05 ppm` ¹H).
+  - Excludes unassigned `0.00 ppm` TMS from poisoning global ¹H `maxCompInt`, skips global intensity cutoffs in spec-guided ¹H mode (delegating per-bracket filtering to Style-1 with a `≤4`-apex cap for dense complex multiplets), adds direct `spec.real()` vertical-zoom fallback for ¹³C, and automatically scales dilute ¹H spectra to `~72%` compound height when giant HOD/solvent exceeds `2.2×` compound height.
+- **2D SI Contour & External 1D Trace Normalization (`local-nmr-bridge v1.7.7`)**:
+  - Automatically normalizes anomalously thick/crushed 2D contours (`contours.lineWidth > 1.0 → 0.65`, `contours.scaling < 1.15 → 1.38`), replaces noisy internal 2D projections with cleaned external 1D ¹H/¹³C traces (`setTrace(2, clean1HSpec)` / `setTrace(1, clean13CSpec/clean1HSpec)` + `updateTraces()`), and frames HSQC F1 tightly to protonated carbons (`docRanges.c_hsqc`).
+- **Diastereotopic CH₂ 3D NOESY 1-to-1 Bijection & Deduplication (`nmr-pub-curator v1.1.1`)**:
+  - Fixed `resolve_noesy_3d_atoms` so any diastereotopic CH₂ group carrying two distinct proton labels (e.g., `H-10a`/`H-10b`, `H-5a`/`H-5b`) without explicit `h1_face`/`h2_face` is globally resolved to a 1-to-1 bijection minimizing total 3D distance across all referenced NOESY entries, plus undirected atom-pair deduplication (`seen_pairs`) — preventing duplicate stacked NOESY arrows on the same 3D hydrogen atom.
 
 ## [v1.1.0] — 2026-12-22 (Bidirectional LSD-CEGAR + Full SI 1D/2D NMR Auto-Export)
 

@@ -1,0 +1,5100 @@
+# /// script
+# requires-python = ">=3.10, <3.13"
+# dependencies = [
+#     "numpy>=1.26,<2.3",
+#     "scipy>=1.13,<1.17",
+#     "networkx>=3.2,<4",
+#     "pillow>=10.0,<12",
+#     "matplotlib>=3.8,<3.11",
+#     "rdkit>=2024.3,<2026.9",
+#     "openpyxl>=3.1,<4",
+#     "python-docx>=1.1,<2",
+#     "python-pptx>=0.6.23,<2",
+#     "lxml>=4.9,<6",
+# ]
+# ///
+"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.1.1).
+
+Subcommands:
+    doctor          Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health
+    draft-2d        Generate editable ACS 1996 2D structure draft (.cdxml + .png) for chemist review/tweaking
+    validate        Audit single-source compound_spec.json consistency
+    build-excel     Generate journal 3-line Excel Table 1 + 10-col 2D Audit
+    build-fig1a     Generate ACS 1996 14.4 pt COSY/HMBC CDXML + vector SVG/PDF/PNG via Joint MILP
+    render-3d       Generate 600-dpi transparent PyMOL 3D ball-and-stick PNG + PSE (w/ Python fallback)
+    build-combined  Generate Combined PDF/SVG/PNG + Native Layered Editable PPTX + Offline 3D HTML Viewer
+    build-word      Generate journal-ready Word (.docx) manuscript with synced figure & Table 1
+    run-all         Execute full end-to-end publication pipeline (with optional --user-cdxml locked-structure!)
+"""
+from __future__ import annotations
+
+import os
+# Respect local CPU concurrency cap <= 4 (prevents full-core thermal/power spikes)
+for _ev in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_ev, "2")
+
+import argparse
+import base64
+import io
+import json
+import math
+import re
+import shutil
+import subprocess
+import sys
+from collections import deque
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import numpy as np
+from PIL import Image, ImageDraw
+from rdkit import Chem
+from rdkit.Chem import AllChem, rdCoordGen, rdDetermineBonds, rdMolDescriptors
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import matplotlib.path as mpath
+import matplotlib.patheffects as pe
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from studio_html_template import render_studio_html
+
+try:
+    from hmbc_layout_engine import (
+        StructureMismatchError,
+        build_pinning_model,
+        build_scene_geometry,
+        export_overlay_cdxml,
+        export_styled_cdxml,
+        find_lsd_binaries,
+        load_cdxml_2d as milp_load_cdxml_2d,
+        load_molecule as milp_load_molecule,
+        make_dual_configs,
+        solve_joint_milp,
+        solve_joint_milp_cegar,
+        solve_pure_pinning,
+    )
+    HAS_HMBC_MILP_ENGINE = True
+    HAS_LSD_CEGAR_ENGINE = True
+except Exception as _milp_imp_err:
+    HAS_HMBC_MILP_ENGINE = False
+    HAS_LSD_CEGAR_ENGINE = False
+    _HMBC_MILP_IMPORT_ERR = str(_milp_imp_err)
+
+SKILL_DIR = SCRIPT_DIR.parent
+PRESETS_PATH = SKILL_DIR / "references" / "style_presets.json"
+PYMOL_WORKER = SCRIPT_DIR / "pymol_render_worker.py"
+
+
+def bdir(out_dir: Path) -> Path:
+    d = out_dir / "_build"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+def _pick_sans_font() -> str:
+    try:
+        from matplotlib import font_manager
+        avail = {f.name for f in font_manager.fontManager.ttflist}
+        for cand in ("Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"):
+            if cand in avail:
+                return cand
+    except Exception:
+        pass
+    return "DejaVu Sans"
+
+
+_SANS_FONT = _pick_sans_font()
+plt.rcParams["font.family"] = "sans-serif"
+plt.rcParams["font.sans-serif"] = [_SANS_FONT, "Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"]
+plt.rcParams["pdf.fonttype"] = 42
+plt.rcParams["ps.fonttype"] = 42
+plt.rcParams["svg.fonttype"] = "none"
+plt.rcParams["mathtext.fontset"] = "custom"
+plt.rcParams["mathtext.rm"] = _SANS_FONT
+plt.rcParams["mathtext.bf"] = f"{_SANS_FONT}:bold"
+plt.rcParams["mathtext.it"] = f"{_SANS_FONT}:italic"
+plt.rcParams["mathtext.default"] = "bf"
+
+
+def load_preset(style_name: str) -> tuple[str, dict]:
+    presets = json.loads(PRESETS_PATH.read_text(encoding="utf-8"))
+    if style_name in presets:
+        return style_name, presets[style_name]
+    low = style_name.strip().lower()
+    for key, cfg in presets.items():
+        if low in [a.lower() for a in cfg.get("aliases", [])]:
+            return key, cfg
+    raise SystemExit(f"ERROR: Unknown style '{style_name}'. Available: {list(presets.keys())}")
+
+
+def hex_to_rgb01(h: str) -> tuple[float, float, float]:
+    h = h.lstrip("#")
+    return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0)
+
+
+def hex_to_rgb255(h: str) -> tuple[int, int, int]:
+    h = h.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def safe_id(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", s).strip("_") or "compound"
+
+
+def load_overrides(path: str | None) -> dict:
+    if path and os.path.isfile(path):
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    return {}
+
+
+# ==============================================================================
+# MOLECULE / MAPPING HELPERS (ANY SMILES / CDXML / CIF / XYZ / ETKDGv3-MMFF94)
+# ==============================================================================
+def build_labeled_mol(spec: dict) -> tuple[Chem.Mol, dict[str, int]]:
+    """Build RDKit heavy-atom Mol from spec['smiles'] with label -> atom_idx mapping."""
+    mol = Chem.MolFromSmiles(spec["smiles"])
+    if mol is None:
+        raise SystemExit(f"ERROR: Invalid SMILES in spec: {spec['smiles']}")
+    amap_dict = spec.get("atom_map_to_label", {})
+    lbl_to_idx: dict[str, int] = {}
+    auto_c = 1
+    for at in mol.GetAtoms():
+        am = at.GetAtomMapNum()
+        if am and str(am) in amap_dict:
+            lbl = amap_dict[str(am)]
+        elif am:
+            lbl = str(am)
+        elif at.GetAtomicNum() == 6:
+            lbl = str(auto_c)
+            auto_c += 1
+        else:
+            lbl = f"{at.GetSymbol()}{at.GetIdx()+1}"
+        at.SetProp("jnp", lbl)
+        at.SetAtomMapNum(0)  # clear map number so depiction stays clean
+        lbl_to_idx[lbl] = at.GetIdx()
+    Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
+    return mol, lbl_to_idx
+
+
+def parse_cif_to_mol(cif_path: str) -> tuple[Chem.Mol, list[str]]:
+    txt = Path(cif_path).read_text(encoding="latin1")
+    gv = lambda k: float(re.search(rf"^{k}\s+([0-9.\-]+)", txt, re.M).group(1).split("(")[0])
+    a, b, c = gv("_cell_length_a"), gv("_cell_length_b"), gv("_cell_length_c")
+    al, be, ga = [math.radians(gv(k)) for k in ("_cell_angle_alpha", "_cell_angle_beta", "_cell_angle_gamma")]
+    v = math.sqrt(1 - math.cos(al) ** 2 - math.cos(be) ** 2 - math.cos(ga) ** 2 + 2 * math.cos(al) * math.cos(be) * math.cos(ga))
+    M = np.array([
+        [a, b * math.cos(ga), c * math.cos(be)],
+        [0, b * math.sin(ga), c * (math.cos(al) - math.cos(be) * math.cos(ga)) / math.sin(ga)],
+        [0, 0, c * v / math.sin(ga)],
+    ])
+    lines = txt.splitlines()
+    cif_atoms = {}
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == "loop_":
+            cols = []
+            j = i + 1
+            while j < len(lines) and lines[j].strip().startswith("_"):
+                cols.append(lines[j].strip()); j += 1
+            if "_atom_site_label" in cols and "_atom_site_fract_x" in cols:
+                il, it, ix, iy, iz = [cols.index(k) for k in ("_atom_site_label", "_atom_site_type_symbol", "_atom_site_fract_x", "_atom_site_fract_y", "_atom_site_fract_z")]
+                while j < len(lines) and lines[j].strip() and not lines[j].strip().startswith(("loop_", "_", "#")):
+                    ps = lines[j].split()
+                    if len(ps) > max(il, it, ix, iy, iz):
+                        f = lambda s: float(s.split("(")[0])
+                        cif_atoms[ps[il]] = {"elem": ps[it], "cart": M @ np.array([f(ps[ix]), f(ps[iy]), f(ps[iz])])}
+                    j += 1
+                break
+        i += 1
+    labels = list(cif_atoms.keys())
+    xyz = [str(len(labels)), "cif"] + [
+        f"{cif_atoms[k]['elem']} {cif_atoms[k]['cart'][0]:.6f} {cif_atoms[k]['cart'][1]:.6f} {cif_atoms[k]['cart'][2]:.6f}"
+        for k in labels
+    ]
+    mol_h = Chem.MolFromXYZBlock("\n".join(xyz))
+    rdDetermineBonds.DetermineBonds(mol_h, charge=0)
+    # Keep largest connected fragment (drops co-crystallized H2O/solvent automatically!)
+    frags = Chem.GetMolFrags(mol_h, asMols=False, sanitizeFrags=False)
+    largest = set(max(frags, key=len))
+    kept_labels = [labels[idx] for idx in sorted(largest)]
+    xyz_main = [str(len(kept_labels)), "cif_main"] + [
+        f"{cif_atoms[k]['elem']} {cif_atoms[k]['cart'][0]:.6f} {cif_atoms[k]['cart'][1]:.6f} {cif_atoms[k]['cart'][2]:.6f}"
+        for k in kept_labels
+    ]
+    mol_main = Chem.MolFromXYZBlock("\n".join(xyz_main))
+    rdDetermineBonds.DetermineBonds(mol_main, charge=0)
+    return mol_main, kept_labels
+
+
+def build_3d_mol(spec: dict, fast_3d: bool = False) -> tuple[Chem.Mol, list[str], dict[str, int], str]:
+    """3-Tier 3D conformer loader: .cif > .xyz/.sdf > automatic RDKit ETKDGv3 + MMFF94."""
+    mol_ref, _ = build_labeled_mol(spec)
+    p3d = spec.get("structure_3d_path")
+    if p3d and os.path.isfile(p3d):
+        ext = Path(p3d).suffix.lower()
+        if ext == ".cif":
+            mol_h, atom_names = parse_cif_to_mol(p3d)
+            prov = spec.get("conformer_source_note") or "single-crystal X-ray conformer"
+        elif ext == ".xyz":
+            mol_h = Chem.MolFromXYZBlock(Path(p3d).read_text(encoding="utf-8", errors="ignore"))
+            rdDetermineBonds.DetermineBonds(mol_h, charge=0)
+            atom_names = [
+                (f"{a.GetSymbol()}{a.GetIdx()+1}" if len(f"{a.GetSymbol()}{a.GetIdx()+1}") <= 4 else f"{a.GetSymbol()[:1]}{a.GetIdx()+1}")
+                for a in mol_h.GetAtoms()
+            ]
+            prov = spec.get("conformer_source_note") or "DFT-optimized conformer"
+        elif ext in (".sdf", ".mol"):
+            mol_h = Chem.MolFromMolBlock(Path(p3d).read_text(encoding="utf-8", errors="ignore"), removeHs=False)
+            if mol_h is None:
+                raise SystemExit(f"ERROR: Failed to parse 3D SDF/MOL file: {p3d}")
+            if mol_h.GetNumAtoms() == Chem.RemoveHs(mol_h).GetNumAtoms():
+                mol_h = Chem.AddHs(mol_h, addCoords=True)
+            atom_names = [
+                (f"{a.GetSymbol()}{a.GetIdx()+1}" if len(f"{a.GetSymbol()}{a.GetIdx()+1}") <= 4 else f"{a.GetSymbol()[:1]}{a.GetIdx()+1}")
+                for a in mol_h.GetAtoms()
+            ]
+            prov = spec.get("conformer_source_note") or "DFT-optimized conformer"
+        else:
+            raise SystemExit(f"Unsupported 3D format: {ext}")
+        # Map heavy atoms of mol_h to JNP labels via substructure match with mol_ref
+        mol_no_h = Chem.RemoveHs(mol_h)
+        matches = mol_no_h.GetSubstructMatches(mol_ref, uniquify=True)
+        if not matches:
+            raise SystemExit("ERROR: 3D structure topology does not match spec['smiles']!")
+        match = matches[0]
+        heavy_indices = [i for i, a in enumerate(mol_h.GetAtoms()) if a.GetAtomicNum() != 1]
+        jnp_to_3d_heavy = {}
+        for ref_i, h_no_i in enumerate(match):
+            lbl = mol_ref.GetAtomWithIdx(ref_i).GetProp("jnp")
+            jnp_to_3d_heavy[lbl] = heavy_indices[h_no_i]
+        return mol_h, [n.replace("'", "p") for n in atom_names], jnp_to_3d_heavy, prov
+
+    # Tier 3: Fast, lightweight, NOESY-consistent ETKDGv3 + MMFF94/UFF conformer (capped <= 4 threads)
+    mol_h = Chem.AddHs(mol_ref)
+    params = AllChem.ETKDGv3()
+    params.randomSeed = 20261216
+    params.numThreads = 4
+    params.pruneRmsThresh = 0.35
+    n_confs = 12 if fast_3d else 28
+    n_iters = 150 if fast_3d else 250
+    cids = list(AllChem.EmbedMultipleConfs(mol_h, numConfs=n_confs, params=params))
+    if not cids:
+        params.useRandomCoords = True
+        cids = list(AllChem.EmbedMultipleConfs(mol_h, numConfs=10 if fast_3d else 16, params=params))
+    if not cids:
+        AllChem.EmbedMolecule(mol_h, randomSeed=20261216)
+        cids = [0]
+
+    # Fast force-field minimization (MMFF94, auto-fallback to UFF if parameters missing)
+    energies: dict[int, float] = {}
+    used_ff = "MMFF94"
+    if AllChem.MMFFHasAllMoleculeParams(mol_h):
+        res_ff = AllChem.MMFFOptimizeMoleculeConfs(mol_h, numThreads=4, maxIters=n_iters)
+        for cid, (conv, eng) in zip(cids, res_ff):
+            if math.isfinite(eng):
+                energies[cid] = float(eng)
+    else:
+        used_ff = "UFF"
+        res_ff = AllChem.UFFOptimizeMoleculeConfs(mol_h, numThreads=4, maxIters=n_iters)
+        for cid, (conv, eng) in zip(cids, res_ff):
+            if math.isfinite(eng):
+                energies[cid] = float(eng)
+    if not energies:
+        energies = {cid: 0.0 for cid in cids}
+
+    # Build quick JNP-heavy -> H-idx lookup for lightweight NOESY-consistency tie-breaker.
+    # IMPORTANT: PyMOL's MOL2 reader truncates atom names to 4 characters; always emit unique <=4-char IDs!
+    jnp_to_3d_heavy: dict[str, int] = {}
+    atom_names: list[str] = []
+    for at in mol_h.GetAtoms():
+        if at.GetAtomicNum() != 1:
+            lbl = at.GetProp("jnp")
+            jnp_to_3d_heavy[lbl] = at.GetIdx()
+        nm = f"{at.GetSymbol()}{at.GetIdx()+1}"
+        if len(nm) > 4:
+            nm = f"{at.GetSymbol()[:1]}{at.GetIdx()+1}"
+        atom_names.append(nm)
+
+    min_e = min(energies.values())
+    cand_cids = [cid for cid, eng in energies.items() if eng - min_e <= 6.0] or [min(energies, key=energies.get)]
+    noesy_pairs = []
+    for item in spec.get("fig1b_noesy", []):
+        i1 = jnp_to_3d_heavy.get(item.get("atom1"))
+        i2 = jnp_to_3d_heavy.get(item.get("atom2"))
+        if i1 is not None and i2 is not None:
+            hs1 = [nb.GetIdx() for nb in mol_h.GetAtomWithIdx(i1).GetNeighbors() if nb.GetAtomicNum() == 1] or [i1]
+            hs2 = [nb.GetIdx() for nb in mol_h.GetAtomWithIdx(i2).GetNeighbors() if nb.GetAtomicNum() == 1] or [i2]
+            noesy_pairs.append((item.get("h1", ""), item.get("h2", ""), hs1, hs2))
+
+    best_cid, best_score = cand_cids[0], 1e18
+    for cid in cand_cids:
+        conf_c = mol_h.GetConformer(cid)
+        viol = 0.0
+        for _, _, hs1, hs2 in noesy_pairs:
+            dmin = min(conf_c.GetAtomPosition(a).Distance(conf_c.GetAtomPosition(b)) for a in hs1 for b in hs2)
+            if dmin > 4.2:
+                viol += (dmin - 4.2) ** 2 * 3.0
+        score = viol + 0.15 * (energies[cid] - min_e)
+        if score < best_score:
+            best_score, best_cid = score, cid
+
+    conf_best = Chem.Conformer(mol_h.GetConformer(best_cid))
+    # Gentle non-blocking diagnostic if any NOESY distance is unusually long in the chosen conformer
+    long_pairs = []
+    for h1_s, h2_s, hs1, hs2 in noesy_pairs:
+        dmin = min(conf_best.GetAtomPosition(a).Distance(conf_best.GetAtomPosition(b)) for a in hs1 for b in hs2)
+        if dmin > 4.5:
+            long_pairs.append(f"{h1_s}<->{h2_s} ({dmin:.2f} A)")
+    if long_pairs:
+        print(f"[render-3d] Note: NOESY pair(s) > 4.5 A in {used_ff} conformer: {', '.join(long_pairs)}")
+
+    mol_h.RemoveAllConformers()
+    mol_h.AddConformer(conf_best, assignId=True)
+    prov = spec.get("conformer_source_note") or f"{used_ff}-minimized conformer"
+    return mol_h, atom_names, jnp_to_3d_heavy, prov
+
+
+def write_mol2(mol_h: Chem.Mol, atom_names: list[str], out_path: Path, title: str):
+    m_k = Chem.Mol(mol_h)
+    try:
+        Chem.Kekulize(m_k, clearAromaticFlags=True)
+    except Exception:
+        pass
+    conf = m_k.GetConformer()
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(f"@<TRIPOS>MOLECULE\n{title}\n")
+        f.write(f" {m_k.GetNumAtoms()} {m_k.GetNumBonds()} 1 0 0\n")
+        f.write("SMALL\nNO_CHARGES\n\n@<TRIPOS>ATOM\n")
+        for idx, at in enumerate(m_k.GetAtoms()):
+            p = conf.GetAtomPosition(idx)
+            f.write(f"{idx+1:7d} {atom_names[idx]:<8s} {p.x:10.4f} {p.y:10.4f} {p.z:10.4f} {at.GetSymbol():<5s} 1 LIG 0.0000\n")
+        f.write("@<TRIPOS>BOND\n")
+        for b_idx, b in enumerate(m_k.GetBonds()):
+            bo = max(1, int(round(b.GetBondTypeAsDouble())))
+            f.write(f"{b_idx+1:6d} {b.GetBeginAtomIdx()+1:5d} {b.GetEndAtomIdx()+1:5d} {bo}\n")
+
+
+# ==============================================================================
+# SUBCOMMAND 1: VALIDATE (SINGLE-SOURCE 5-LAYER CHEMICAL INTEGRITY AUDIT)
+# ==============================================================================
+def _norm_nmr_lbl(s: str) -> str:
+    return re.sub(r"[′’`]", "'", str(s).strip())
+
+
+def _split_row_pos_labels(pos: str, norm_lbl_to_idx: dict[str, int]) -> list[str]:
+    p = _norm_nmr_lbl(pos)
+    if not p:
+        return []
+    if p in norm_lbl_to_idx:
+        return [p]
+    # Handle diastereotopic CH2 split rows such as '9a', '11b', "3'a", '18a' -> carbon stem '9', '11', "3'", '18'
+    m_ab = re.match(r"^(\d+'?)[ab]$", p)
+    if m_ab and m_ab.group(1) in norm_lbl_to_idx:
+        return [m_ab.group(1)]
+    if "/" in p:
+        parts = []
+        for x in p.split("/"):
+            xn = _norm_nmr_lbl(x)
+            if not xn:
+                continue
+            if xn in norm_lbl_to_idx:
+                parts.append(xn)
+            else:
+                m2 = re.match(r"^(\d+'?)[ab]$", xn)
+                parts.append(m2.group(1) if (m2 and m2.group(1) in norm_lbl_to_idx) else xn)
+        if parts:
+            return parts
+    return [p]
+
+
+def _parse_hmbc_target_tokens(raw_hmbc: str) -> list[tuple[str, bool]]:
+    """Parse comma/semicolon-separated HMBC targets from rows[*].hmbc_all.
+    Returns list of (normalized_label, is_annotated_long_range_4J).
+    """
+    txt = str(raw_hmbc or "").strip()
+    if not txt or txt in ("-", "—", "–", "none", "None", "N/A"):
+        return []
+    # Skip non-HMBC prose notes like "(NOESY +EXCH <-> H2O)"
+    if re.match(r"^\s*\([^)]*(?:NOESY|EXCH|H2O|exchange)[^)]*\)\s*$", txt, re.I):
+        return []
+    out: list[tuple[str, bool]] = []
+    for chunk in re.split(r"[,;]+", txt):
+        c = chunk.strip()
+        if not c or c in ("-", "—", "–"):
+            continue
+        is_lr = bool(re.search(r"\b[45]J\b|[⁴⁵]J|long[- ]?range", c, re.I))
+        # Strip parenthetical remarks such as (weak), (4J), (overlapped)
+        c_clean = re.sub(r"\([^)]*\)", "", c).strip()
+        if not c_clean:
+            continue
+        # Remove leading C- / H- / Me- prefix when numeric/prime label follows
+        c_clean = re.sub(r"^(?:C-|H3?-|H2-|Me-)", "", c_clean, flags=re.I).strip()
+        c_clean = re.sub(r"^C(?=\d)", "", c_clean)
+        for sub in c_clean.split("/"):
+            sub_n = _norm_nmr_lbl(sub)
+            sub_n = re.sub(r"^(?:C-|H3?-|H2-|Me-)", "", sub_n, flags=re.I).strip()
+            if sub_n and re.match(r"^[0-9A-Za-z][0-9A-Za-z'\-]*$", sub_n):
+                out.append((sub_n, is_lr))
+    return out
+
+
+def cmd_validate(spec: dict, out_dir: Path, strict_exit: bool = False) -> dict:
+    mol, lbl_to_idx = build_labeled_mol(spec)
+    norm_lbl_to_idx = {_norm_nmr_lbl(k): v for k, v in lbl_to_idx.items()}
+    idx_to_lbl = {v: _norm_nmr_lbl(k) for k, v in lbl_to_idx.items()}
+    dmat = Chem.GetDistanceMatrix(mol)
+
+    calc_formula = rdMolDescriptors.CalcMolFormula(mol)
+    n_rings_sssr = mol.GetRingInfo().NumRings()
+    n_rings_euler = mol.GetNumBonds() - mol.GetNumAtoms() + len(Chem.GetMolFrags(mol))
+    n_rings_calc = n_rings_euler
+    rows = spec["rows"]
+    carbon_rows = [r for r in rows if r.get("dC") is not None]
+    nonprot_labels = {_norm_nmr_lbl(r["pos"]) for r in rows if str(r.get("ctype", "")).strip().upper() == "C"}
+    fig1a_hmbc_cur = spec.setdefault("fig1a_hmbc", [])
+    fig1a_cosy_cur = spec.setdefault("fig1a_cosy", [])
+    fig1b_noesy_cur = spec.setdefault("fig1b_noesy", [])
+    hmbc_targets = {_norm_nmr_lbl(dst) for _, dst in fig1a_hmbc_cur}
+    unlocked_nonprot = sorted(nonprot_labels - hmbc_targets) if fig1a_hmbc_cur else []
+
+    warnings = []
+    advisories = []
+
+    # --- Layer 0: Formula, ring count (accept Euler circuit rank OR RDKit symmSSSR for bridged systems), quaternary HMBC lock ---
+    if calc_formula != spec["formula"]:
+        warnings.append(f"Formula mismatch: SMILES gives {calc_formula}, spec says {spec['formula']}")
+    if spec.get("rings") is not None and spec["rings"] not in (n_rings_euler, n_rings_sssr):
+        warnings.append(f"Ring count mismatch: SMILES has {n_rings_euler} rings (SSSR {n_rings_sssr}), spec says {spec['rings']}")
+    if unlocked_nonprot:
+        warnings.append(f"Nonprotonated carbons not locked by fig1a_hmbc: {unlocked_nonprot}")
+    for src, dst in fig1a_hmbc_cur:
+        sn, dn = _norm_nmr_lbl(src), _norm_nmr_lbl(dst)
+        if sn not in norm_lbl_to_idx:
+            warnings.append(f"HMBC donor '{src}' not found in SMILES atom labels")
+        if dn not in norm_lbl_to_idx:
+            warnings.append(f"HMBC target '{dst}' not found in SMILES atom labels")
+
+    # --- Layer 1 & 2: Carbon label mapping, ctype vs RDKit H-count, and dC vs heteroatom/unsaturation ---
+    ctype_expected_h = {"C": 0, "CH": 1, "CH2": 2, "CH3": 3}
+    covered_c_idxs: set[int] = set()
+    for r in carbon_rows:
+        pos_raw = str(r.get("pos", "")).strip()
+        dC_raw = r.get("dC")
+        try:
+            dC_val = float(dC_raw)
+        except Exception:
+            dC_val = None
+        ct_raw = str(r.get("ctype") or "").strip()
+        ct_norm = re.sub(r"^\d+\s*[×xX]\s*", "", ct_raw).replace("₂", "2").replace("₃", "3").upper().strip()
+        exp_h = ctype_expected_h.get(ct_norm)
+
+        toks = _split_row_pos_labels(pos_raw, norm_lbl_to_idx)
+        for tok in toks:
+            if tok not in norm_lbl_to_idx:
+                warnings.append(
+                    f"[AtomMap] Carbon row pos='{pos_raw}' (token='{tok}', dC={dC_raw}, {ct_raw}) "
+                    f"not found in SMILES atom_map_to_label!"
+                )
+                continue
+            aidx = norm_lbl_to_idx[tok]
+            at = mol.GetAtomWithIdx(aidx)
+            if at.GetAtomicNum() != 6:
+                warnings.append(
+                    f"[AtomMap] Carbon row pos='{pos_raw}' (token='{tok}') maps to non-carbon element "
+                    f"'{at.GetSymbol()}' in SMILES!"
+                )
+                continue
+            covered_c_idxs.add(aidx)
+            actual_h = at.GetTotalNumHs()
+            if exp_h is not None and actual_h != exp_h:
+                warnings.append(
+                    f"[Multiplicity] pos='{tok}' (dC={dC_raw}): Table says '{ct_raw}' ({exp_h}H), "
+                    f"but mapped SMILES atom has {actual_h}H — check atom_map_to_label!"
+                )
+            if dC_val is not None:
+                is_unsat = at.GetIsAromatic() or any(b.GetBondTypeAsDouble() >= 2.0 for b in at.GetBonds())
+                is_carbonyl = any(
+                    b.GetBondTypeAsDouble() >= 2.0 and b.GetOtherAtom(at).GetAtomicNum() in (7, 8, 16)
+                    for b in at.GetBonds()
+                )
+                has_hetero_nb = any(nb.GetAtomicNum() in (7, 8, 9, 15, 16, 17, 35, 53) for nb in at.GetNeighbors())
+                has_o_nb = any(nb.GetAtomicNum() == 8 for nb in at.GetNeighbors())
+                if (not is_unsat) and dC_val >= 72.0 and (not has_hetero_nb):
+                    warnings.append(
+                        f"[ChemEnv] C-{tok} (dC={dC_val} ppm): downfield sp3 carbon (>=72 ppm) has NO bonded "
+                        f"heteroatom (O/N/hal) in SMILES — likely swapped with an oxygenated carbon!"
+                    )
+                if dC_val >= 165.0 and (not is_unsat):
+                    warnings.append(
+                        f"[ChemEnv] C-{tok} (dC={dC_val} ppm): >=165 ppm resonance mapped to saturated sp3 carbon!"
+                    )
+                if is_carbonyl and dC_val <= 145.0:
+                    warnings.append(
+                        f"[ChemEnv] C-{tok} (dC={dC_val} ppm): C=O/C=N carbonyl atom in SMILES cannot have dC <= 145 ppm!"
+                    )
+                if (not is_unsat) and has_o_nb and dC_val <= 42.0:
+                    warnings.append(
+                        f"[ChemEnv] C-{tok} (dC={dC_val} ppm): O-bonded sp3 carbon in SMILES cannot have dC <= 42 ppm!"
+                    )
+
+    if carbon_rows:
+        orphan_c = [
+            idx_to_lbl.get(at.GetIdx(), f"idx{at.GetIdx()}")
+            for at in mol.GetAtoms()
+            if at.GetAtomicNum() == 6 and at.GetIdx() not in covered_c_idxs
+        ]
+        if orphan_c:
+            warnings.append(
+                f"[AtomMap] Orphan SMILES carbon(s) not matched by any Table 1 row: {orphan_c[:10]} "
+                f"(check atom_map_to_label for typos or swapped labels!)"
+            )
+
+    # --- Layer 3: COSY covalent bond connectivity audit ---
+    cosy_d2: list[str] = []
+    cosy_bad: list[str] = []
+    for pair in fig1a_cosy_cur:
+        if len(pair) != 2:
+            continue
+        a, b = _norm_nmr_lbl(pair[0]), _norm_nmr_lbl(pair[1])
+        if a not in norm_lbl_to_idx or b not in norm_lbl_to_idx:
+            warnings.append(f"[COSY] Atom label missing in SMILES atom_map_to_label: {pair}")
+            continue
+        d_hb = int(round(float(dmat[norm_lbl_to_idx[a]][norm_lbl_to_idx[b]])))
+        if d_hb == 0 or d_hb >= 3:
+            cosy_bad.append(f"{a}-{b}(d={d_hb})")
+        elif d_hb == 2:
+            cosy_d2.append(f"{a}-{b}")
+    if cosy_bad:
+        warnings.append(
+            f"[COSY] Non-adjacent COSY pair(s) >=3 heavy-atom bonds apart (impossible for 1H-1H COSY; "
+            f"likely atom_map_to_label scramble): {cosy_bad[:8]}"
+        )
+    if len(cosy_d2) >= 3 or (len(fig1a_cosy_cur) >= 4 and len(cosy_d2) / max(1, len(fig1a_cosy_cur)) > 0.20):
+        warnings.append(
+            f"[COSY] Too many non-vicinal COSY pairs (d_heavy=2): {cosy_d2[:8]} — "
+            f"likely atom_map_to_label mismatch!"
+        )
+    elif cosy_d2:
+        advisories.append(f"Long-range 4J COSY pair(s) detected (d_heavy=2): {cosy_d2}")
+
+    # --- Layer 4: HMBC 2J/3J topological distance audit (fig1a_hmbc + rows[*].hmbc_all) ---
+    fig1a_hmbc_far: list[str] = []
+    for src, dst in fig1a_hmbc_cur:
+        sn, dn = _norm_nmr_lbl(src), _norm_nmr_lbl(dst)
+        if sn in norm_lbl_to_idx and dn in norm_lbl_to_idx:
+            d_hb = int(round(float(dmat[norm_lbl_to_idx[sn]][norm_lbl_to_idx[dn]])))
+            if d_hb >= 4:
+                fig1a_hmbc_far.append(f"{src}->{dst}({d_hb+1}J)")
+    if fig1a_hmbc_far:
+        warnings.append(
+            f"[HMBC] fig1a_hmbc contains >=5J correlations (d_heavy>=4), likely atom_map_to_label error: {fig1a_hmbc_far[:8]}"
+        )
+
+    hmbc_all_total = 0
+    hmbc_all_ge4: list[str] = []
+    hmbc_all_d3_unmarked: list[str] = []
+    for r in rows:
+        pos_raw = str(r.get("pos", "")).strip()
+        src_toks = [t for t in _split_row_pos_labels(pos_raw, norm_lbl_to_idx) if t in norm_lbl_to_idx]
+        if not src_toks:
+            continue
+        dst_items = _parse_hmbc_target_tokens(r.get("hmbc_all", ""))
+        for dst_tok, is_lr in dst_items:
+            if dst_tok not in norm_lbl_to_idx:
+                continue
+            # For symmetric paired rows (e.g. 5'/9'), use minimum bond distance across the equivalent carbons
+            d_min = min(int(round(float(dmat[norm_lbl_to_idx[st]][norm_lbl_to_idx[dst_tok]]))) for st in src_toks)
+            if d_min == 0:
+                continue
+            hmbc_all_total += 1
+            if d_min >= 4 and not is_lr:
+                hmbc_all_ge4.append(f"{pos_raw}->{dst_tok}({d_min+1}J)")
+            elif d_min == 3 and not is_lr:
+                hmbc_all_d3_unmarked.append(f"{pos_raw}->{dst_tok}(4J)")
+    if len(hmbc_all_ge4) >= 2:
+        warnings.append(
+            f"[HMBC] {len(hmbc_all_ge4)} entries in rows[*].hmbc_all are >=5J (d_heavy>=4), strongly indicating "
+            f"atom_map_to_label scramble: {hmbc_all_ge4[:8]}"
+        )
+    n_ge3_unmarked = len(hmbc_all_ge4) + len(hmbc_all_d3_unmarked)
+    if hmbc_all_total >= 10 and n_ge3_unmarked >= 4 and (n_ge3_unmarked / hmbc_all_total) > 0.22:
+        sample_lr = (hmbc_all_ge4 + hmbc_all_d3_unmarked)[:8]
+        warnings.append(
+            f"[HMBC] {n_ge3_unmarked}/{hmbc_all_total} ({100.0*n_ge3_unmarked/hmbc_all_total:.0f}%) HMBC correlations "
+            f"in hmbc_all are >=4J (d_heavy>=3): {sample_lr} — check atom_map_to_label for ring flips/swaps!"
+        )
+
+    # --- Layer 5: NOESY atom existence & alpha/beta face-vs-category consistency ---
+    for item in fig1b_noesy_cur:
+        a1 = _norm_nmr_lbl(item.get("atom1", ""))
+        a2 = _norm_nmr_lbl(item.get("atom2", ""))
+        h1, h2 = item.get("h1", a1), item.get("h2", a2)
+        if a1 not in norm_lbl_to_idx:
+            warnings.append(f"[NOESY] atom1='{item.get('atom1')}' ({h1}<->{h2}) not found in SMILES atom_map_to_label!")
+        if a2 not in norm_lbl_to_idx:
+            warnings.append(f"[NOESY] atom2='{item.get('atom2')}' ({h1}<->{h2}) not found in SMILES atom_map_to_label!")
+        f1 = str(item.get("h1_face", "")).strip().lower()
+        f2 = str(item.get("h2_face", "")).strip().lower()
+        cat = str(item.get("category", "")).strip().lower()
+        if cat not in ("alpha", "beta", "interdomain"):
+            warnings.append(f"[NOESY] Invalid category='{item.get('category')}' for {h1}<->{h2} (must be 'alpha', 'beta', or 'interdomain')!")
+        elif f1 in ("alpha", "α") and f2 in ("alpha", "α") and cat == "beta":
+            warnings.append(
+                f"[NOESY] Face/category conflict for {h1}<->{h2}: h1_face='alpha' & h2_face='alpha' "
+                f"but category='beta' — must be 'alpha' (or 'interdomain')!"
+            )
+        elif f1 in ("beta", "β") and f2 in ("beta", "β") and cat == "alpha":
+            warnings.append(
+                f"[NOESY] Face/category conflict for {h1}<->{h2}: h1_face='beta' & h2_face='beta' "
+                f"but category='alpha' — must be 'beta' (or 'interdomain')!"
+            )
+
+    cosy_set_v = {frozenset((_norm_nmr_lbl(x[0]), _norm_nmr_lbl(x[1]))) for x in fig1a_cosy_cur if len(x) == 2}
+    redundant_2bond = [
+        f"{s}->{d}" for s, d in fig1a_hmbc_cur
+        if frozenset((_norm_nmr_lbl(s), _norm_nmr_lbl(d))) in cosy_set_v and _norm_nmr_lbl(d) not in nonprot_labels
+    ]
+    if redundant_2bond:
+        advisories.append(f"HMBC arrows overlapping existing COSY bold bonds (safe to trim from Fig 1A): {redundant_2bond[:10]}")
+    if len(fig1a_hmbc_cur) > 22:
+        advisories.append(
+            f"fig1a_hmbc has {len(fig1a_hmbc_cur)} arrows (>22); for maximum clarity keep 12-18 key diagnostic HMBCs (all nonprotonated carbons + ring junctions) on Fig 1A and keep the full list in Table 1/Excel."
+        )
+
+    report = {
+        "ok": len(warnings) == 0,
+        "compound_id": spec["compound_id"],
+        "formula_spec": spec["formula"],
+        "formula_smiles": calc_formula,
+        "rings_smiles": n_rings_calc,
+        "carbon_rows": len(carbon_rows),
+        "nonprotonated_carbons": sorted(nonprot_labels),
+        "unlocked_nonprotonated": unlocked_nonprot,
+        "cosy_count": len(fig1a_cosy_cur),
+        "hmbc_count": len(fig1a_hmbc_cur),
+        "hmbc_all_checked": hmbc_all_total,
+        "noesy_count": len(fig1b_noesy_cur),
+        "warnings": warnings,
+        "advisories": advisories,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rep_path = bdir(out_dir) / f"{safe_id(spec['compound_id'])}_validation_report.json"
+    rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"[validate] ok={report['ok']} | formula={calc_formula} | rings={n_rings_calc} | "
+          f"COSY={report['cosy_count']} HMBC={report['hmbc_count']} (pool={hmbc_all_total}) NOESY={report['noesy_count']} | report={rep_path}")
+    if warnings:
+        for w in warnings:
+            print("  WARNING:", w)
+    if advisories:
+        for adv in advisories:
+            print("  ADVISORY:", adv)
+    if strict_exit and not report["ok"]:
+        raise SystemExit(
+            f"ERROR [validate-gate]: {len(warnings)} chemical integrity error(s) detected in spec.json! "
+            f"Run 'inspect-smiles' to verify exact heavy-atom map indices, fix atom_map_to_label / Table 1 / "
+            f"COSY / HMBC / NOESY categories in spec.json, and re-run validate until ok=True."
+        )
+    return report
+
+
+# ==============================================================================
+# SUBCOMMAND 2: BUILD-EXCEL (JNP/JACS 3-LINE TABLE + 10-COL AUDIT SHEET)
+# ==============================================================================
+def cmd_build_excel(spec: dict, out_dir: Path, style_name: str, preset: dict) -> Path:
+    import openpyxl
+    from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cid = spec["compound_id"]
+    rows = spec["rows"]
+
+    # Build Fig 1A HMBC & Fig 1B NOESY reverse maps directly from spec
+    hmbc_by_pos: dict[str, list[str]] = {}
+    for src, dst in spec["fig1a_hmbc"]:
+        hmbc_by_pos.setdefault(src, []).append(f"C-{dst}")
+    noesy_by_pos: dict[str, list[str]] = {}
+    cat_tag = {"beta": "β", "alpha": "α", "interdomain": "Interdomain"}
+    for n in spec["fig1b_noesy"]:
+        tag = cat_tag.get(n["category"], n["category"])
+        dist_s = f"{n['dist_angstrom']:.2f} Å, " if n.get("dist_angstrom") else ""
+        p1 = re.sub(r"^H3?-?", "", n["h1"])
+        p2 = re.sub(r"^H3?-?", "", n["h2"])
+        noesy_by_pos.setdefault(p1, []).append(f"{n['h2']} ({dist_s}{tag})")
+        noesy_by_pos.setdefault(p2, []).append(f"{n['h1']} ({dist_s}{tag})")
+
+    def rt(*parts):
+        blocks = []
+        for p in parts:
+            if isinstance(p, str):
+                blocks.append(TextBlock(InlineFont(rFont="Times New Roman", sz=10), p))
+            else:
+                txt = p[0]; b = p[1] if len(p) > 1 else False; it = p[2] if len(p) > 2 else False
+                va = p[3] if len(p) > 3 else None; sz = p[4] if len(p) > 4 else 10
+                blocks.append(TextBlock(InlineFont(rFont="Times New Roman", sz=sz, b=b, i=it, vertAlign=va), txt))
+        return CellRichText(*blocks)
+
+    def fmt_dc(val, ct, sup=None):
+        if val is None: return ""
+        parts = [f"{val:.1f}, "]
+        if ct == "CH2": parts += ["CH", ("2", False, False, "subscript")]
+        elif ct == "CH3": parts += ["CH", ("3", False, False, "subscript")]
+        else: parts += [ct or ""]
+        if sup: parts += [(sup, False, True, "superscript")]
+        return rt(*parts)
+
+    wb = openpyxl.Workbook()
+    ws1 = wb.active
+    ws1.title = "Table 1_Journal"
+    thin = Side(style="thin", color="000000")
+    med = Side(style="medium", color="000000")
+    fill_hdr = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+    font_reg = Font(name="Times New Roman", size=10)
+    font_hdr = Font(name="Times New Roman", size=10, bold=True)
+
+    solv = spec["solvent"]
+    ws1.merge_cells("A1:C1")
+    ws1["A1"] = rt(
+        ("Table 1. ", True, False, None, 10.5),
+        ("1", True, False, "superscript", 10.5),
+        (f"H ({spec['freq_h_mhz']} MHz) and ", True, False, None, 10.5),
+        ("13", True, False, "superscript", 10.5),
+        (f"C ({spec['freq_c_mhz']} MHz) NMR Spectroscopic Data for ", True, False, None, 10.5),
+        (f"{cid}", True, False, None, 10.5),
+        (f" in {solv} (", True, False, None, 10.5),
+        ("δ", True, True, None, 10.5),
+        (" in ppm, ", True, False, None, 10.5),
+        ("J", True, True, None, 10.5),
+        (" in Hz)", True, False, None, 10.5),
+    )
+    ws1["A1"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    ws1.row_dimensions[1].height = 24
+
+    ws1.merge_cells("A2:A3"); ws1.merge_cells("B2:C2")
+    ws1["A2"] = "position"; ws1["A2"].font = font_hdr; ws1["A2"].alignment = Alignment(horizontal="center", vertical="center")
+    ws1["B2"] = rt((f"{cid}", True, False), ("a", False, True, "superscript"))
+    ws1["B2"].alignment = Alignment(horizontal="center", vertical="center")
+    ws1["B3"] = rt(("δ", False, True), ("C", False, False, "subscript"), (", type", False, False))
+    ws1["C3"] = rt(("δ", False, True), ("H", False, False, "subscript"), (" (", False, False), ("J", False, True), (" in Hz)", False, False))
+    ws1["B3"].alignment = Alignment(horizontal="center", vertical="center")
+    ws1["C3"].alignment = Alignment(horizontal="center", vertical="center")
+    for r in (2, 3):
+        ws1.row_dimensions[r].height = 19
+        for c in range(1, 4): ws1.cell(r, c).fill = fill_hdr
+    ws1["A2"].border = Border(top=med)
+    ws1["B2"].border = Border(top=med, bottom=thin); ws1["C2"].border = Border(top=med, bottom=thin)
+    for c in range(1, 4): ws1.cell(3, c).border = Border(bottom=thin)
+
+    cur_r = 4
+    for item in rows:
+        pos_disp = item["pos"].replace("'", "′")
+        cA = ws1.cell(cur_r, 1, pos_disp); cA.font = font_reg; cA.alignment = Alignment(horizontal="center", vertical="center")
+        cB = ws1.cell(cur_r, 2); cB.value = fmt_dc(item.get("dC"), item.get("ctype"), item.get("c_footnote"))
+        if isinstance(cB.value, str): cB.font = font_reg
+        cB.alignment = Alignment(horizontal="center", vertical="center")
+        cC = ws1.cell(cur_r, 3)
+        h_fn = item.get("h_footnote")
+        cC.value = rt(item["dH"], (h_fn, False, True, "superscript")) if (h_fn and item["dH"] != "—") else item["dH"]
+        if isinstance(cC.value, str): cC.font = font_reg
+        cC.alignment = Alignment(horizontal="left", vertical="center")
+        ws1.row_dimensions[cur_r].height = 17.5
+        cur_r += 1
+    for c in range(1, 4): ws1.cell(cur_r - 1, c).border = Border(bottom=med)
+
+    fns = spec.get("footnotes") or {"a": f"Recorded in {solv} ({spec['freq_h_mhz']} MHz for 1H, {spec['freq_c_mhz']} MHz for 13C)."}
+    for idx_f, (k_f, txt_f) in enumerate(fns.items()):
+        rf = cur_r + idx_f
+        ws1.merge_cells(start_row=rf, start_column=1, end_row=rf, end_column=3)
+        cell = ws1.cell(rf, 1, rt((k_f, False, True, "superscript", 9), (txt_f, False, False, None, 9)))
+        cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+        ws1.row_dimensions[rf].height = 26
+
+    ws1.column_dimensions["A"].width = 13; ws1.column_dimensions["B"].width = 18; ws1.column_dimensions["C"].width = 34
+
+    # Sheet 2: 10-column Single-Source Audit
+    ws2 = wb.create_sheet("2D_NMR_Complete_Audit")
+    ws2.merge_cells("A1:J1")
+    ws2["A1"] = f"{cid} Single-Source 1D/2D NMR Audit ({style_name}, {spec['freq_h_mhz']}/{spec['freq_c_mhz']} MHz, {solv})"
+    ws2["A1"].font = Font(name="Times New Roman", size=11, bold=True)
+    ws2.row_dimensions[1].height = 24
+    headers2 = [
+        "Position", "CIF/Map Label", "δC (ppm)", "Type", "δH (mult, J in Hz)",
+        "¹H–¹H COSY", "All Observed HMBC", "Fig 1A Arrows (HMBC)", "All Observed NOESY", "Fig 1B NOESY (3-Color)"
+    ]
+    fill_h2 = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+    fill_sync = PatternFill(start_color="E8F4EA", end_color="E8F4EA", fill_type="solid")
+    ws2.row_dimensions[2].height = 28
+    for c, h in enumerate(headers2, 1):
+        cell = ws2.cell(2, c, h); cell.font = Font(name="Times New Roman", size=9.5, bold=True)
+        cell.fill = fill_sync if c in (8, 10) else fill_h2
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = Border(top=med, bottom=thin, left=thin, right=thin)
+
+    r2 = 3
+    for item in rows:
+        pos = item["pos"]; parent = re.sub(r"[ab]$", "", pos)
+        f1a = ", ".join(hmbc_by_pos.get(pos, hmbc_by_pos.get(parent, []))) or "—"
+        f1b = "; ".join(noesy_by_pos.get(pos, [])) or "—"
+        vals = [
+            pos.replace("'", "′") + (f" ({item['subpos']})" if item.get("subpos") else ""),
+            item.get("cif_label", ""),
+            round(item["dC"], 1) if item.get("dC") is not None else "",
+            item.get("ctype") or "",
+            item["dH"],
+            (item.get("cosy") or "—").replace("'", "′"),
+            (item.get("hmbc_all") or "—").replace("'", "′"),
+            f1a.replace("'", "′"),
+            (item.get("noesy_all") or "—").replace("'", "′"),
+            f1b.replace("'", "′"),
+        ]
+        for c, v in enumerate(vals, 1):
+            cell = ws2.cell(r2, c, v)
+            cell.font = Font(name="Times New Roman", size=9.5, bold=(c in (8, 10) and v != "—"))
+            cell.alignment = Alignment(horizontal="center" if c <= 4 else "left", vertical="center", wrap_text=True)
+            cell.border = Border(bottom=Side(style="hair", color="BFBFBF"), left=thin, right=thin)
+            if c == 3 and isinstance(v, float): cell.number_format = "0.0"
+        ws2.row_dimensions[r2].height = 22
+        r2 += 1
+    for c in range(1, 11): ws2.cell(r2 - 1, c).border = Border(bottom=med, left=thin, right=thin)
+    for idx_w, w in enumerate([13, 12, 11, 10, 24, 18, 26, 22, 28, 30], 1):
+        ws2.column_dimensions[openpyxl.utils.get_column_letter(idx_w)].width = w
+    ws2.freeze_panes = "A3"
+
+    out_xlsx = out_dir / f"{safe_id(cid)}_NMR_Table.xlsx"
+    wb.save(out_xlsx)
+    print(f"[build-excel] Saved {out_xlsx} ({out_xlsx.stat().st_size} B)")
+    return out_xlsx
+
+
+# ==============================================================================
+# SUBCOMMAND 3: BUILD-FIG1A (STRICT ACS 1996 14.4 PT + AUTO-DECONFLICT HMBC)
+# ==============================================================================
+def bezier_pts(p0, p3, bulge, ts, te, n=27):
+    dv = p3 - p0; L = np.linalg.norm(dv)
+    if L < 1e-6: return p0, p0, p3, p3, np.tile(p0, (n, 1))
+    u = dv / L; norm = np.array([u[1], -u[0]])
+    mid = 0.5 * (p0 + p3)
+    Q = mid + (1.35 * bulge) * norm
+    t0 = Q - p0; t0 /= (np.linalg.norm(t0) + 1e-9)
+    t3 = Q - p3; t3 /= (np.linalg.norm(t3) + 1e-9)
+    s0 = p0 + t0 * min(ts, 0.28 * L)
+    s3 = p3 + t3 * min(te, 0.28 * L)
+    c1 = s0 + 0.62 * (Q - s0)
+    c2 = s3 + 0.62 * (Q - s3)
+    t_arr = np.linspace(0.0, 1.0, n)
+    arr = np.array([((1 - t) ** 3) * s0 + 3 * ((1 - t) ** 2) * t * c1 + 3 * (1 - t) * (t ** 2) * c2 + (t ** 3) * s3 for t in t_arr])
+    return s0, c1, c2, s3, arr
+
+
+def _segments_intersect(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray, eps: float = 1e-6) -> bool:
+    """Strict 2D open-segment intersection test (excludes shared endpoints)."""
+    def ccw(p1, p2, p3):
+        return (p2[0] - p1[0]) * (p3[1] - p1[1]) - (p2[1] - p1[1]) * (p3[0] - p1[0])
+    d1, d2 = ccw(a, b, c), ccw(a, b, d)
+    d3, d4 = ccw(c, d, a), ccw(c, d, b)
+    return (d1 * d2 < -eps) and (d3 * d4 < -eps)
+
+
+def _audit_2d_layout(pts: dict[str, np.ndarray], bonds: list, elems: dict[str, int],
+                     mol=None, bond_len: float = 14.4) -> dict:
+    """Quantitative ChemDraw-like 2D structure aesthetics health audit (lower score = cleaner)."""
+    hbonds = [(a, b) for a, b, _, _ in bonds if elems.get(a, 6) != 1 and elems.get(b, 6) != 1]
+    hkeys = [k for k in pts if elems.get(k, 6) != 1]
+    lens = np.array([float(np.linalg.norm(pts[a] - pts[b])) for a, b in hbonds], float) if hbonds else np.array([bond_len])
+    ratios = lens / max(bond_len, 1e-6)
+    min_r, max_r = float(ratios.min()), float(ratios.max())
+    cv = float(np.std(ratios))
+
+    # Count non-adjacent heavy bond crossings
+    crossings = 0
+    for i in range(len(hbonds)):
+        a1, b1 = hbonds[i]
+        for j in range(i + 1, len(hbonds)):
+            a2, b2 = hbonds[j]
+            if a1 in (a2, b2) or b1 in (a2, b2):
+                continue
+            if _segments_intersect(pts[a1], pts[b1], pts[a2], pts[b2]):
+                crossings += 1
+
+    # Non-bonded heavy atom clash check
+    bonded_set = {frozenset((a, b)) for a, b in hbonds}
+    min_clash = 999.0
+    clash_pen = 0.0
+    for i in range(len(hkeys)):
+        for j in range(i + 1, len(hkeys)):
+            u, v = hkeys[i], hkeys[j]
+            if frozenset((u, v)) in bonded_set:
+                continue
+            d = float(np.linalg.norm(pts[u] - pts[v]))
+            if d < min_clash:
+                min_clash = d
+            if d < 0.62 * bond_len:
+                clash_pen += (0.62 * bond_len - d) * 3.5
+
+    # Bond-length uniformity penalty (allows gentle 0.78..1.35 flexibility for complex bridged cores, heavily penalizes extremes)
+    bond_pen = 0.0
+    for r in ratios:
+        if r < 0.72:
+            bond_pen += ((0.72 - r) * 30.0) ** 2 + 8.0
+        elif r > 1.48:
+            bond_pen += ((r - 1.48) * 18.0) ** 2 + 6.0
+        else:
+            bond_pen += ((r - 1.0) * 3.5) ** 2
+
+    # 5- and 6-membered ring regularity check
+    ring_pen = 0.0
+    if mol is not None:
+        ri = mol.GetRingInfo()
+        for ring in ri.AtomRings():
+            rlen = len(ring)
+            if rlen not in (5, 6):
+                continue
+            ideal = 108.0 if rlen == 5 else 120.0
+            lbls = [mol.GetAtomWithIdx(idx).GetProp("jnp") for idx in ring]
+            if not all(l in pts for l in lbls):
+                continue
+            for k in range(rlen):
+                p_prev = pts[lbls[(k - 1) % rlen]]
+                p_cur = pts[lbls[k]]
+                p_next = pts[lbls[(k + 1) % rlen]]
+                v1, v2 = p_prev - p_cur, p_next - p_cur
+                n1, n2 = np.linalg.norm(v1), np.linalg.norm(v2)
+                if n1 > 1e-4 and n2 > 1e-4:
+                    cos_a = max(-1.0, min(1.0, float(np.dot(v1, v2) / (n1 * n2))))
+                    ang = math.degrees(math.acos(cos_a))
+                    if abs(ang - ideal) > 12.0:
+                        ring_pen += (abs(ang - ideal) - 12.0) * 0.25
+
+    total_score = crossings * 42.0 + clash_pen + bond_pen + ring_pen
+    return {
+        "score": round(total_score, 2),
+        "min_ratio": round(min_r, 2),
+        "max_ratio": round(max_r, 2),
+        "cv": round(cv, 3),
+        "crossings": crossings,
+        "min_nonbonded_pt": round(min_clash if min_clash < 900 else bond_len, 1),
+    }
+
+
+def _align_2d_horizontal(pts: dict[str, np.ndarray], bonds: list, elems: dict[str, int]) -> dict[str, np.ndarray]:
+    """Rotate auto-generated 2D structure to standard horizontal ChemDraw orientation (snapped to 30 deg grid)."""
+    hkeys = [k for k in pts if elems.get(k, 6) != 1]
+    if len(hkeys) < 3:
+        return pts
+    arr = np.array([pts[k] for k in hkeys], float)
+    ctr = arr.mean(axis=0)
+    centered = arr - ctr
+    _, _, Vt = np.linalg.svd(centered, full_matrices=False)
+    # Principal axis angle -> rotate horizontal
+    ang0 = math.atan2(Vt[0, 1], Vt[0, 0])
+    # Refine by snapping dominant heavy-bond angles to standard ChemDraw 30-degree multiples (0/30/60/90/...)
+    hbonds = [(a, b) for a, b, _, _ in bonds if elems.get(a, 6) != 1 and elems.get(b, 6) != 1]
+    best_ang = -ang0
+    if hbonds:
+        best_err = 1e18
+        for delta_deg in np.linspace(-15.0, 15.0, 61):
+            cand_ang = -ang0 + math.radians(delta_deg)
+            c, s = math.cos(cand_ang), math.sin(cand_ang)
+            err = 0.0
+            for a, b in hbonds:
+                dv = pts[b] - pts[a]
+                rx = c * dv[0] - s * dv[1]
+                ry = s * dv[0] + c * dv[1]
+                deg = (math.degrees(math.atan2(ry, rx)) + 360.0) % 30.0
+                d_grid = min(deg, 30.0 - deg)
+                err += d_grid * d_grid
+            if err < best_err:
+                best_err, best_ang = err, cand_ang
+    c, s = math.cos(best_ang), math.sin(best_ang)
+    R = np.array([[c, -s], [s, c]], float)
+    rot = {k: (R @ (v - ctr)) + ctr for k, v in pts.items()}
+    # Ensure horizontal span >= vertical span when roughly elongated
+    r_arr = np.array([rot[k] for k in hkeys], float)
+    if (r_arr[:, 1].max() - r_arr[:, 1].min()) > 1.25 * (r_arr[:, 0].max() - r_arr[:, 0].min()):
+        R90 = np.array([[0.0, 1.0], [-1.0, 0.0]], float)
+        rot = {k: (R90 @ (v - ctr)) + ctr for k, v in rot.items()}
+    return rot
+
+
+def _relax_2d_outliers(pts: dict[str, np.ndarray], bonds: list, elems: dict[str, int],
+                       bond_len: float = 14.4) -> dict[str, np.ndarray]:
+    """Bounded gentle Clean-Up relaxation for extreme bond lengths or severe atom clashes (preserves topology)."""
+    hbonds = [(a, b) for a, b, _, _ in bonds if elems.get(a, 6) != 1 and elems.get(b, 6) != 1]
+    hkeys = [k for k in pts if elems.get(k, 6) != 1]
+    if not hbonds:
+        return pts
+    lens = [float(np.linalg.norm(pts[a] - pts[b])) for a, b in hbonds]
+    bonded_set = {frozenset((a, b)) for a, b in hbonds}
+    has_outlier = any(l < 0.72 * bond_len or l > 1.50 * bond_len for l in lens)
+    has_clash = any(
+        float(np.linalg.norm(pts[hkeys[i]] - pts[hkeys[j]])) < 0.55 * bond_len
+        for i in range(len(hkeys)) for j in range(i + 1, len(hkeys))
+        if frozenset((hkeys[i], hkeys[j])) not in bonded_set
+    )
+    if not (has_outlier or has_clash):
+        return pts
+
+    cur = {k: v.copy() for k, v in pts.items()}
+    orig = {k: v.copy() for k, v in pts.items()}
+    max_shift = 0.32 * bond_len
+    for _ in range(18):
+        disp = {k: np.zeros(2, float) for k in hkeys}
+        # 1. Gentle bond-length spring pulling extreme bonds smoothly toward [0.88, 1.28]*bond_len
+        for a, b in hbonds:
+            dv = cur[b] - cur[a]
+            L = float(np.linalg.norm(dv))
+            if L < 1e-4:
+                continue
+            u = dv / L
+            target = min(1.28 * bond_len, max(0.88 * bond_len, L))
+            if abs(L - target) > 0.02 * bond_len:
+                f = 0.22 * (L - target) * u
+                disp[a] += f
+                disp[b] -= f
+        # 2. Gentle non-bonded clash repulsion
+        for i in range(len(hkeys)):
+            for j in range(i + 1, len(hkeys)):
+                u_k, v_k = hkeys[i], hkeys[j]
+                if frozenset((u_k, v_k)) in bonded_set:
+                    continue
+                dv = cur[v_k] - cur[u_k]
+                d = float(np.linalg.norm(dv))
+                if 1e-4 < d < 0.65 * bond_len:
+                    push = 0.28 * (0.65 * bond_len - d) * (dv / d)
+                    disp[u_k] -= push
+                    disp[v_k] += push
+        for k in hkeys:
+            nxt = cur[k] + disp[k]
+            delta = nxt - orig[k]
+            dn = float(np.linalg.norm(delta))
+            if dn > max_shift:
+                nxt = orig[k] + delta * (max_shift / dn)
+            cur[k] = nxt
+    # 3. Snap any stretched/compressed terminal exocyclic leaf bonds (deg == 1, e.g. -OH, =O, -CH3) to exact 1.00 * bond_len
+    deg_map: dict[str, list[str]] = {k: [] for k in hkeys}
+    for a, b in hbonds:
+        deg_map[a].append(b); deg_map[b].append(a)
+    for k, nbs in deg_map.items():
+        if len(nbs) == 1:
+            parent = nbs[0]
+            dv = cur[k] - cur[parent]
+            L = float(np.linalg.norm(dv))
+            if L > 1e-4 and (L < 0.88 * bond_len or L > 1.12 * bond_len):
+                cand_pt = cur[parent] + (dv / L) * bond_len
+                # Accept exact bond_len snap if it does not introduce a severe clash with another atom
+                min_other = min(
+                    (float(np.linalg.norm(cand_pt - cur[o])) for o in hkeys if o not in (k, parent)),
+                    default=99.0,
+                )
+                if min_other >= 0.55 * bond_len:
+                    cur[k] = cand_pt
+
+    # Re-normalize median heavy bond back to exact bond_len
+    nlens = [float(np.linalg.norm(cur[a] - cur[b])) for a, b in hbonds]
+    sc = bond_len / float(np.median(nlens)) if nlens else 1.0
+    return {k: v * sc for k, v in cur.items()}
+
+
+def _build_rdkit_2d_candidate(mol_base, engine: str, bond_len: float):
+    """Build one 2D layout candidate ('CoordGen' or 'RDKit'), align horizontally, clean outliers, and wedge."""
+    m = Chem.Mol(mol_base)
+    if engine == "CoordGen":
+        rdCoordGen.AddCoords(m)
+    else:
+        AllChem.Compute2DCoords(m, canonOrient=True, useCoordGen=False)
+    try:
+        Chem.Kekulize(m, clearAromaticFlags=True)
+    except Exception:
+        pass
+    conf = m.GetConformer()
+    raw_lens = [
+        float(np.linalg.norm(np.array(conf.GetAtomPosition(b.GetBeginAtomIdx()))[:2] - np.array(conf.GetAtomPosition(b.GetEndAtomIdx()))[:2]))
+        for b in m.GetBonds()
+    ]
+    sc = bond_len / float(np.median(raw_lens)) if raw_lens else bond_len
+    pts, elems, nhyds = {}, {}, {}
+    for at in m.GetAtoms():
+        lbl = at.GetProp("jnp")
+        p = conf.GetAtomPosition(at.GetIdx())
+        pts[lbl] = np.array([p.x * sc, -p.y * sc], float)
+        elems[lbl] = at.GetAtomicNum()
+        if at.GetAtomicNum() != 6:
+            nhyds[lbl] = at.GetTotalNumHs()
+    raw_bonds = [
+        (m.GetAtomWithIdx(b.GetBeginAtomIdx()).GetProp("jnp"),
+         m.GetAtomWithIdx(b.GetEndAtomIdx()).GetProp("jnp"),
+         str(max(1, int(round(b.GetBondTypeAsDouble())))), "")
+        for b in m.GetBonds()
+    ]
+    pts = _align_2d_horizontal(pts, raw_bonds, elems)
+    pts = _relax_2d_outliers(pts, raw_bonds, elems, bond_len=bond_len)
+
+    # Write cleaned coordinates back into conformer (flip Y back to RDKit convention) & recompute wedges
+    for at in m.GetAtoms():
+        xy = pts[at.GetProp("jnp")]
+        conf.SetAtomPosition(at.GetIdx(), (float(xy[0] / bond_len), float(-xy[1] / bond_len), 0.0))
+    Chem.WedgeMolBonds(m, conf)
+    bonds = []
+    for b in m.GetBonds():
+        j1 = m.GetAtomWithIdx(b.GetBeginAtomIdx()).GetProp("jnp")
+        j2 = m.GetAtomWithIdx(b.GetEndAtomIdx()).GetProp("jnp")
+        ord_s = str(max(1, int(round(b.GetBondTypeAsDouble()))))
+        bd = b.GetBondDir()
+        disp = "WedgeBegin" if bd == Chem.BondDir.BEGINWEDGE else ("WedgedHashBegin" if bd == Chem.BondDir.BEGINDASH else "")
+        bonds.append((j1, j2, ord_s, disp))
+    audit = _audit_2d_layout(pts, bonds, elems, mol=m, bond_len=bond_len)
+    return pts, bonds, elems, nhyds, audit
+
+
+def get_2d_geometry(spec: dict, bond_len: float = 14.4, quiet: bool = False):
+    """Obtain strict 14.40 pt 2D coordinates & stereo bonds (v1.5: chirality-aware CDXML + never overthrows user CDXML!)."""
+    mol, lbl_to_idx = build_labeled_mol(spec)
+    cdx_src = spec.get("structure_2d_cdxml")
+    if cdx_src and os.path.isfile(cdx_src):
+        if HAS_HMBC_MILP_ENGINE:
+            try:
+                pts, bonds, elems, nhyds, _, _, match_audit, _ = milp_load_cdxml_2d(
+                    mol, Path(cdx_src), bond_len=bond_len, frag_id=spec.get("structure_2d_frag_id")
+                )
+            except StructureMismatchError as sme:
+                raise SystemExit(
+                    f"ERROR [Structure-Diff]: {sme}\n"
+                    f"  Diff details: {json.dumps(sme.diff_report, ensure_ascii=False)}"
+                ) from sme
+            aud = _audit_2d_layout(pts, bonds, elems, mol=mol, bond_len=bond_len)
+            if not quiet:
+                print(
+                    f"[2d-layout] engine=CDXML-ChiralLocked | chiral={match_audit.get('chiral_agreed')}/{match_audit.get('chiral_total_cdx')} "
+                    f"| bond_ratio={aud['min_ratio']}..{aud['max_ratio']} | crossings={aud['crossings']} | min_nonbonded={aud['min_nonbonded_pt']}pt"
+                )
+            # v1.5 rule: NEVER silently overthrow user's hand-drawn CDXML (even macrocycles with long ether bridges!)
+            return pts, bonds, elems, nhyds
+
+        root = ET.parse(cdx_src).getroot()
+        frags = root.find("page").findall("fragment")
+        fid = spec.get("structure_2d_frag_id")
+        src_frag = next((f for f in frags if f.attrib.get("id") == fid), frags[0])
+        rw = Chem.RWMol(); id_to_idx, node_info = {}, {}
+        for n in src_frag.findall("n"):
+            nid = n.attrib["id"]; el = int(n.attrib.get("Element", "6"))
+            x, y = map(float, n.attrib["p"].split())
+            node_info[nid] = {"el": el, "xy": np.array([x, y], float)}
+            if el != 1: id_to_idx[nid] = rw.AddAtom(Chem.Atom(el))
+        for b in src_frag.findall("b"):
+            b1, b2 = b.attrib["B"], b.attrib["E"]
+            if b1 in id_to_idx and b2 in id_to_idx:
+                rw.AddBond(id_to_idx[b1], id_to_idx[b2], {"1": Chem.BondType.SINGLE, "2": Chem.BondType.DOUBLE, "3": Chem.BondType.TRIPLE}.get(b.attrib.get("Order", "1"), Chem.BondType.SINGLE))
+        m_cdx = rw.GetMol(); Chem.SanitizeMol(m_cdx)
+        match = m_cdx.GetSubstructMatches(mol, uniquify=True)[0]
+        idx_to_id = {v: k for k, v in id_to_idx.items()}
+        id_to_lbl = {idx_to_id[cdx_i]: mol.GetAtomWithIdx(ref_i).GetProp("jnp") for ref_i, cdx_i in enumerate(match)}
+        for b in src_frag.findall("b"):
+            b1, b2 = b.attrib["B"], b.attrib["E"]
+            if node_info[b1]["el"] == 1 and b2 in id_to_lbl: id_to_lbl[b1] = "H-" + id_to_lbl[b2]
+            if node_info[b2]["el"] == 1 and b1 in id_to_lbl: id_to_lbl[b2] = "H-" + id_to_lbl[b1]
+        pts = {id_to_lbl[nid]: node_info[nid]["xy"] for nid in id_to_lbl}
+        bonds = [(id_to_lbl[b.attrib["B"]], id_to_lbl[b.attrib["E"]], b.attrib.get("Order", "1"), b.attrib.get("Display", "")) for b in src_frag.findall("b")]
+        elems = {id_to_lbl[nid]: node_info[nid]["el"] for nid in id_to_lbl}
+        nhyds = {}
+        for at in mol.GetAtoms():
+            if at.GetAtomicNum() != 6:
+                nhyds[at.GetProp("jnp")] = at.GetTotalNumHs()
+        hlens = [np.linalg.norm(pts[a] - pts[b]) for a, b, _, _ in bonds if elems[a] != 1 and elems[b] != 1]
+        sc = bond_len / float(np.median(hlens)) if hlens else 1.0
+        pts = {k: v * sc for k, v in pts.items()}
+        aud = _audit_2d_layout(pts, bonds, elems, mol=mol, bond_len=bond_len)
+        if not quiet:
+            print(f"[2d-layout] engine=CDXML | bond_ratio={aud['min_ratio']}..{aud['max_ratio']} | crossings={aud['crossings']} | min_nonbonded={aud['min_nonbonded_pt']}pt")
+        return pts, bonds, elems, nhyds
+
+    # Multi-candidate automatic 2D Clean-Up: compare CoordGen vs classic RDKit & pick highest chemical aesthetics score
+    cands = []
+    for eng in ("CoordGen", "RDKit"):
+        try:
+            cands.append((eng, *_build_rdkit_2d_candidate(mol, eng, bond_len)))
+        except Exception:
+            pass
+    if not cands:
+        raise RuntimeError("Failed to generate 2D coordinates from SMILES")
+    cands.sort(key=lambda item: item[5]["score"])
+    best_eng, pts, bonds, elems, nhyds, aud = cands[0]
+    if not quiet:
+        print(f"[2d-layout] engine={best_eng} | bond_ratio={aud['min_ratio']}..{aud['max_ratio']} | crossings={aud['crossings']} | min_nonbonded={aud['min_nonbonded_pt']}pt | score={aud['score']}")
+    return pts, bonds, elems, nhyds
+
+
+def _format_mpl_chem_label(lbl: str, bold: bool, ljust: str = "Center") -> str:
+    """Format heteroatom labels like NH2/H2N/OH with real ChemDraw right-justification flip & chemical subscripts."""
+    # ChemDraw 22.2 native XML stores 'OH'/'NH'/'NH2' even when LabelJustification='Right' (which visually renders HO/HN/H2N)
+    if ljust == "Right":
+        _flip = {"OH": "HO", "NH": "HN", "NH2": "H2N", "SH": "HS", "PH2": "H2P"}
+        lbl = _flip.get(lbl, lbl)
+    if not re.search(r"[A-Za-z]\d+|\d+[A-Za-z]", lbl):
+        return lbl
+    subbed = re.sub(r"(\d+)", r"_{\1}", lbl)
+    return f"$\\mathbf{{{subbed}}}$" if bold else f"$\\mathrm{{{subbed}}}$"
+
+
+def render_cdxml_on_ax(ax, cdxml_path: Path, skip_legend=False, skip_title=False, title_text="", auto_crop=False):
+    root = ET.parse(cdxml_path).getroot()
+    cols = {2: (1, 1, 1), 3: (0, 0, 0)}
+    ct = root.find("colortable")
+    if ct is not None:
+        for idx, c in enumerate(ct.findall("color"), start=2):
+            cols[idx] = (float(c.attrib["r"]), float(c.attrib["g"]), float(c.attrib["b"]))
+    page = root.find("page")
+    has_wh = ("Width" in page.attrib and "Height" in page.attrib)
+    W = float(page.attrib.get("Width", "260")); H = float(page.attrib.get("Height", "260"))
+    bond_len = float(root.attrib.get("BondLength", "14.4"))
+    bond_sp = float(root.attrib.get("BondSpacing", "18")) / 100.0 * bond_len
+    lw_base = float(root.attrib.get("LineWidth", "0.6"))
+    lw_bold = float(root.attrib.get("BoldWidth", "2.0"))
+    hash_sp = float(root.attrib.get("HashSpacing", "2.5"))
+
+    nodes, bonds = {}, []
+    for frag in page.findall("fragment"):
+        for n in frag.findall("n"):
+            nid = n.attrib["id"]; x, y = map(float, n.attrib["p"].split())
+            t_el = n.find("t")
+            lbl, lsize, lbold, ljust = "", 10.0, False, "Center"
+            if t_el is not None:
+                s_els = t_el.findall("s")
+                if s_els:
+                    lbl = "".join((se.text or "") for se in s_els)
+                    lsize = float(s_els[0].attrib.get("size", "10"))
+                    fv = int(s_els[0].attrib.get("face", "0")) if s_els[0].attrib.get("face", "0").isdigit() else 0
+                    lbold = bool(fv & 1)
+                ljust = t_el.attrib.get("LabelJustification", "Center")
+            nodes[nid] = {"xy": np.array([x, y]), "lbl": lbl, "lsize": lsize, "lbold": lbold, "ljust": ljust}
+        for b in frag.findall("b"):
+            bonds.append({
+                "B": b.attrib["B"], "E": b.attrib["E"], "Order": b.attrib.get("Order", "1"),
+                "Display": b.attrib.get("Display", ""), "color": cols.get(int(b.attrib.get("color", "3")), (0, 0, 0)),
+            })
+
+    adj = {nid: set() for nid in nodes}
+    for b in bonds:
+        adj[b["B"]].add(b["E"]); adj[b["E"]].add(b["B"])
+
+    def ring_ctr(u, v):
+        q = deque([[u]]); seen = {u}
+        while q:
+            path = q.popleft()
+            if len(path) > 6: continue
+            cur = path[-1]
+            for nb in adj[cur]:
+                if cur == u and nb == v: continue
+                if nb == v and len(path) >= 3:
+                    return np.mean([nodes[k]["xy"] for k in path + [v]], axis=0)
+                if nb not in seen and len(path) < 6:
+                    seen.add(nb); q.append(path + [nb])
+        return None
+
+    def trim_end(pf, pt, ni):
+        if not ni["lbl"]: return pt
+        dv = pt - pf; L = np.linalg.norm(dv)
+        if L < 1e-3: return pt
+        r = (4.3 if ni["lsize"] >= 9.5 else 3.4) + (0.6 if len(ni["lbl"]) >= 2 else 0.0)
+        return pt - (dv / L) * min(r, 0.45 * L)
+
+    page_texts = []
+    for t in page.findall("t"):
+        x, y = map(float, t.attrib["p"].split()); z = int(t.attrib.get("Z", "100"))
+        align = t.attrib.get("Justification", "Center")
+        s_el = t.find("s"); txt = s_el.text if (s_el is not None and s_el.text) else ""
+        sz = float(s_el.attrib.get("size", "8")) if s_el is not None else 8.0
+        col = cols.get(int(s_el.attrib.get("color", "3")), (0, 0, 0)) if s_el is not None else (0, 0, 0)
+        bold = (s_el is not None and s_el.attrib.get("face") == "1")
+        if skip_legend and txt in ("COSY", "HMBC"): continue
+        if skip_title and txt == title_text and bold and sz >= 9.5: continue
+        page_texts.append({"x": x, "y": y, "z": z, "align": align, "txt": txt, "sz": sz, "col": col, "bold": bold})
+
+    for pt in page_texts:
+        if pt["z"] < 20:
+            ax.text(pt["x"], pt["y"] - pt["sz"] * 0.34, pt["txt"], fontsize=pt["sz"], color=pt["col"],
+                    fontweight="bold" if pt["bold"] else "normal", ha=pt["align"].lower(), va="center", zorder=1)
+
+    for b in bonds:
+        n1, n2 = nodes[b["B"]], nodes[b["E"]]
+        p1 = trim_end(n2["xy"], n1["xy"], n1); p2 = trim_end(n1["xy"], n2["xy"], n2)
+        dv = p2 - p1; L = np.linalg.norm(dv)
+        if L < 1e-3: continue
+        u = dv / L; perp = np.array([-u[1], u[0]])
+        col = b["color"]; disp = b["Display"]; order = b["Order"]
+        if disp == "WedgeBegin":
+            poly = np.array([p1 - perp * 0.28, p1 + perp * 0.28, p2 + perp * 1.65, p2 - perp * 1.65])
+            ax.add_patch(mpatches.Polygon(poly, closed=True, facecolor=col, edgecolor=col, lw=0.2, zorder=4))
+        elif disp == "WedgedHashBegin":
+            n_bars = max(3, int(round(L / hash_sp)) + 1)
+            for ih in range(n_bars):
+                fr = ih / max(1, n_bars - 1); cp = p1 + fr * dv; hw = 0.30 + fr * 1.40
+                ax.plot([cp[0] - perp[0] * hw, cp[0] + perp[0] * hw], [cp[1] - perp[1] * hw, cp[1] + perp[1] * hw],
+                        color=col, lw=0.72, solid_capstyle="butt", zorder=4)
+        elif order == "2":
+            lw_use = lw_bold if disp == "Bold" else lw_base
+            rc = ring_ctr(b["B"], b["E"])
+            if rc is not None:
+                sgn = 1.0 if np.dot(rc - 0.5 * (n1["xy"] + n2["xy"]), perp) > 0 else -1.0
+                ax.plot([p1[0], p2[0]], [p1[1], p2[1]], color=col, lw=lw_use, solid_capstyle="round", zorder=4)
+                off = sgn * bond_sp * perp
+                in1 = p1 + off + u * 2.0; in2 = p2 + off - u * 2.0
+                ax.plot([in1[0], in2[0]], [in1[1], in2[1]], color=col, lw=lw_base if disp != "Bold" else 1.2, solid_capstyle="butt", zorder=4)
+            else:
+                off = 0.5 * bond_sp * perp
+                ax.plot([p1[0] + off[0], p2[0] + off[0]], [p1[1] + off[1], p2[1] + off[1]], color=col, lw=lw_use, solid_capstyle="round", zorder=4)
+                ax.plot([p1[0] - off[0], p2[0] - off[0]], [p1[1] - off[1], p2[1] - off[1]], color=col, lw=lw_use, solid_capstyle="round", zorder=4)
+        else:
+            lw_use = lw_bold if disp == "Bold" else lw_base
+            ax.plot([p1[0], p2[0]], [p1[1], p2[1]], color=col, lw=lw_use, solid_capstyle="round", zorder=5 if disp == "Bold" else 3)
+
+    for nid, n in nodes.items():
+        if not n["lbl"]: continue
+        lbl = _format_mpl_chem_label(n["lbl"], n["lbold"], n["ljust"])
+        ha = "center"; dx = 0.0
+        if n["ljust"] == "Right": ha, dx = "right", 3.5
+        elif n["ljust"] == "Left": ha, dx = "left", -3.4
+        ax.text(n["xy"][0] + dx, n["xy"][1] + 0.3, lbl, fontsize=n["lsize"], color=(0, 0, 0),
+                fontweight="bold" if n["lbold"] else "normal", ha=ha, va="center", zorder=7)
+
+    for crv in page.findall("curve"):
+        if crv.attrib.get("Closed") == "yes": continue
+        pts_c = np.array(list(map(float, crv.attrib["CurvePoints"].split()))).reshape(-1, 2)
+        if skip_legend and pts_c[0][0] > W - 95 and pts_c[0][1] < 48: continue
+        lw_c = float(crv.attrib.get("LineWidth", "0.55"))
+        col_c = cols.get(int(crv.attrib.get("color", "4")), (0.84, 0.15, 0.16))
+        if len(pts_c) == 6:
+            s0, c1, c2, s3 = pts_c[0], pts_c[2], pts_c[3], pts_c[4]
+            if crv.attrib.get("ArrowheadHead") != "Full":
+                ax.plot([s0[0], s3[0]], [s0[1], s3[1]], color=col_c, lw=lw_c, solid_capstyle="butt", zorder=6)
+            else:
+                te = s3 - c2; nt = np.linalg.norm(te)
+                u_end = te / nt if nt > 1e-6 else np.array([1.0, 0.0])
+                hl = float(crv.attrib.get("HeadSize", "295")) * 0.0080; hw = hl * 0.34
+                sh3 = s3 - u_end * (hl * 0.72)
+                path = mpath.Path([s0, c1, c2, sh3], [mpath.Path.MOVETO, mpath.Path.CURVE4, mpath.Path.CURVE4, mpath.Path.CURVE4])
+                ax.add_patch(mpatches.PathPatch(path, facecolor="none", edgecolor=col_c, lw=lw_c, capstyle="round", zorder=8))
+                pe_v = np.array([-u_end[1], u_end[0]])
+                bc = s3 - u_end * hl; nt_p = s3 - u_end * (hl * 0.72)
+                ax.add_patch(mpatches.Polygon(np.array([s3, bc + pe_v * hw, nt_p, bc - pe_v * hw]), closed=True, facecolor=col_c, edgecolor=col_c, lw=0.15, zorder=9))
+
+    for pt in page_texts:
+        if pt["z"] >= 20:
+            is_num = (pt["sz"] <= 8.0 and not pt["bold"])
+            eff = [pe.withStroke(linewidth=0.75, foreground="white", alpha=0.82)] if is_num else None
+            # Place carbon numbers BELOW HMBC arrows (zorder=8..9) so numbers never erase arrowheads; bold titles stay above
+            z_txt = 6.5 if is_num else 10.0
+            ax.text(pt["x"], pt["y"] - pt["sz"] * 0.34, pt["txt"], fontsize=pt["sz"], color=pt["col"],
+                    fontweight="bold" if pt["bold"] else "normal", ha=pt["align"].lower(), va="center", path_effects=eff, zorder=z_txt)
+
+    if auto_crop or not has_wh:
+        xs = [float(n["xy"][0]) for n in nodes.values()]
+        ys = [float(n["xy"][1]) for n in nodes.values()]
+        for crv in page.findall("curve"):
+            if crv.attrib.get("Closed") == "yes": continue
+            vals = list(map(float, crv.attrib["CurvePoints"].split()))
+            xs.extend(vals[0::2]); ys.extend(vals[1::2])
+        for pt in page_texts:
+            xs.append(pt["x"]); ys.append(pt["y"])
+        if xs and ys:
+            pad = 20.0
+            x0, x1 = min(xs) - pad, max(xs) + pad
+            y0, y1 = min(ys) - pad, max(ys) + pad
+            ax.set_xlim(x0, x1); ax.set_ylim(y1, y0); ax.set_aspect("equal"); ax.axis("off")
+            return max(60.0, x1 - x0), max(60.0, y1 - y0)
+    ax.set_xlim(0, W); ax.set_ylim(H, 0); ax.set_aspect("equal"); ax.axis("off")
+    return W, H
+
+
+def _cdxml_content_bounds(cdxml_path: Path, pad: float = 16.0) -> tuple[float, float, float, float, bool]:
+    """Return (x0, x1, y0, y1, has_wh). Uses explicit page Width/Height if present; else tight content crop."""
+    root = ET.parse(cdxml_path).getroot()
+    pg = root.find("page")
+    if "Width" in pg.attrib and "Height" in pg.attrib:
+        wa, ha = float(pg.attrib["Width"]), float(pg.attrib["Height"])
+        return 10.0, wa - 20.0, 22.0, ha - 22.0, True
+    xs, ys = [], []
+    for f in pg.findall("fragment"):
+        for n in f.findall("n"):
+            x, y = map(float, n.attrib["p"].split()); xs.append(x); ys.append(y)
+    for c in pg.findall("curve"):
+        if c.attrib.get("Closed") == "yes": continue
+        vals = list(map(float, c.attrib["CurvePoints"].split()))
+        xs.extend(vals[0::2]); ys.extend(vals[1::2])
+    for t in pg.findall("t"):
+        if "p" in t.attrib:
+            x, y = map(float, t.attrib["p"].split()); xs.append(x); ys.append(y)
+    if xs and ys:
+        return min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad, False
+    return 10.0, 260.0, 22.0, 220.0, False
+
+
+def _cdxml_tight_wh(cdxml_path: Path, default_w: float = 280.0, default_h: float = 240.0) -> tuple[float, float]:
+    root = ET.parse(cdxml_path).getroot()
+    pg = root.find("page")
+    if "Width" in pg.attrib and "Height" in pg.attrib:
+        return float(pg.attrib["Width"]), float(pg.attrib["Height"])
+    x0, x1, y0, y1, _ = _cdxml_content_bounds(cdxml_path, pad=20.0)
+    return max(80.0, x1 - x0), max(80.0, y1 - y0)
+
+
+def cmd_draft_2d(spec: dict, out_dir: Path) -> tuple[Path, Path]:
+    """Stage-2 Human-in-the-Loop Gate: emit clean ACS 1996 2D structure draft (.cdxml + .png)
+    for chemist review / optional ChemDraw redrawing before locked-structure Fig 1A + full suite!"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cid = str(spec["compound_id"])
+    sid = safe_id(cid)
+    cdxml_out = out_dir / f"{sid}_2D_Draft.cdxml"
+    png_out = out_dir / f"{sid}_2D_Draft.png"
+    src_cdx = spec.get("structure_2d_cdxml")
+    if src_cdx and os.path.isfile(src_cdx):
+        shutil.copy2(src_cdx, cdxml_out)
+        cw, ch = _cdxml_tight_wh(cdxml_out)
+        fig = plt.figure(figsize=(cw / 72.0, ch / 72.0), dpi=450)
+        ax = fig.add_axes([0, 0, 1, 1])
+        render_cdxml_on_ax(ax, cdxml_out, title_text=cid, auto_crop=True)
+        fig.savefig(png_out, format="png", dpi=450, bbox_inches="tight", pad_inches=0.06, facecolor="white")
+        plt.close(fig)
+        print(f"[draft-2d] Existing 2D structure copied for review -> {cdxml_out} & {png_out}")
+        return cdxml_out, png_out
+    tmp_cdx, tmp_png = cmd_build_structure(spec["smiles"], cid, out_dir, spec=spec)
+    if tmp_cdx != cdxml_out:
+        shutil.move(str(tmp_cdx), str(cdxml_out))
+    if tmp_png != png_out:
+        shutil.move(str(tmp_png), str(png_out))
+    print(f"[draft-2d] Review/edit {cdxml_out} in ChemDraw, then run: run-all --spec <SPEC> --user-cdxml {cdxml_out} --out-dir <OUT>")
+    return cdxml_out, png_out
+
+
+def cmd_export_plain_structure(spec: dict, out_dir: Path) -> tuple[Path, Path]:
+    """Always deliver a standalone full-stereochemistry plain 2D structure (.cdxml + 600-dpi .png)
+    alongside Fig1A_COSY_HMBC so chemists never lose wedges/hashes for Figure 1 / TOC / Structure charts."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cid = str(spec["compound_id"])
+    sid = safe_id(cid)
+    cdxml_out = out_dir / f"{sid}_Structure.cdxml"
+    png_out = out_dir / f"{sid}_Structure.png"
+    src_cdx = spec.get("structure_2d_cdxml")
+    if src_cdx and os.path.isfile(src_cdx):
+        if Path(src_cdx).resolve() != cdxml_out.resolve():
+            shutil.copy2(src_cdx, cdxml_out)
+        cw, ch = _cdxml_tight_wh(cdxml_out)
+        fig = plt.figure(figsize=(cw / 72.0, ch / 72.0), dpi=600)
+        ax = fig.add_axes([0, 0, 1, 1])
+        render_cdxml_on_ax(ax, cdxml_out, title_text=cid, auto_crop=True)
+        fig.savefig(png_out, format="png", dpi=600, bbox_inches="tight", pad_inches=0.06, facecolor="white")
+        plt.close(fig)
+        print(f"[structure] Full-stereo plain 2D structure saved -> {cdxml_out} & {png_out}")
+        return cdxml_out, png_out
+    cdxml_out, png_out = cmd_build_structure(spec["smiles"], cid, out_dir, spec=spec)
+    # Feed this exact clean stereo template downstream so Fig1A and 3D Kabsch share 100% identical 2D geometry
+    spec["structure_2d_cdxml"] = str(cdxml_out)
+    return cdxml_out, png_out
+
+
+def cmd_build_fig1a(
+    spec: dict,
+    out_dir: Path,
+    style_name: str,
+    preset: dict,
+    overrides: dict,
+    hmbc_mode: str | None = None,
+    lock_structure: bool | None = None,
+    preserve_user_style: bool | None = None,
+    allow_h_nudge: bool = False,
+    legacy_fig1a: bool = False,
+    cegar: str = "auto",
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bd = bdir(out_dir)
+    cid = spec["compound_id"]; sid = safe_id(cid)
+    cdxml_out = out_dir / f"{sid}_Fig1A_COSY_HMBC.cdxml"
+    prebuilt = spec.get("fig1a_prebuilt_cdxml")
+    if prebuilt and os.path.isfile(prebuilt):
+        shutil.copy2(prebuilt, cdxml_out)
+        cw_p, ch_p = _cdxml_tight_wh(cdxml_out)
+        fig = plt.figure(figsize=(cw_p / 72.0, ch_p / 72.0), dpi=600)
+        ax = fig.add_axes([0, 0, 1, 1])
+        render_cdxml_on_ax(ax, cdxml_out, title_text=cid)
+        for ext in ("svg", "pdf", "png"):
+            fig.savefig(bd / f"Fig1A_{sid}.{ext}", format=ext, dpi=600, bbox_inches="tight", pad_inches=0.04)
+        plt.close(fig)
+        print(f"[build-fig1a] Prebuilt CDXML copied -> {cdxml_out}")
+        return cdxml_out
+
+    pa = preset["panel_a"]
+
+    # v1.0 Default Engine: Joint MILP (exact pinning + min-cross + locked user CDXML!)
+    eff_mode = str(hmbc_mode or spec.get("hmbc_selection_mode") or "auto_aesthetic")
+    eff_lock = bool(spec.get("lock_2d_cdxml", False)) if lock_structure is None else bool(lock_structure)
+    eff_preserve = bool(spec.get("preserve_user_style", False)) if preserve_user_style is None else bool(preserve_user_style)
+
+    if HAS_HMBC_MILP_ENGINE and not legacy_fig1a:
+        src_cdx = spec.get("structure_2d_cdxml")
+        if src_cdx and os.path.isfile(src_cdx):
+            cdx_in = Path(src_cdx)
+            # If user supplied a real CDXML and didn't explicitly opt in to nudging, lock structure by default!
+            if lock_structure is None and not allow_h_nudge:
+                eff_lock = True
+        else:
+            # No 2D CDXML on disk yet: auto-generate clean ACS 1996 2D template first!
+            auto_dir = bd / "_auto_2d"
+            auto_cdx, _ = cmd_build_structure(spec["smiles"], str(cid), auto_dir, spec=spec)
+            cdx_in = auto_cdx
+            spec["structure_2d_cdxml"] = str(auto_cdx)
+
+        try:
+            md = milp_load_molecule(
+                spec_path=None,
+                cdxml_path=cdx_in,
+                bond_len=float(pa["bond_length_pt"]),
+                lock_structure=eff_lock,
+                preserve_user_style=eff_preserve,
+                selection_mode=eff_mode,
+                spec_dict=spec,
+            )
+        except StructureMismatchError as sme:
+            raise SystemExit(
+                f"ERROR [Structure-Diff]: User CDXML connectivity does not match spec['smiles']!\n"
+                f"  {sme}\n  Diff: {json.dumps(sme.diff_report, ensure_ascii=False)}"
+            ) from sme
+
+        if md.raw_hmbc:
+            pm = build_pinning_model(md)
+            cegar_mode = str(cegar or spec.get("cegar_mode") or "auto").lower()
+            lsd_exe, _ = find_lsd_binaries() if HAS_LSD_CEGAR_ENGINE else (None, None)
+            use_cegar = False
+            if eff_mode != "fixed_manual" and cegar_mode != "off" and HAS_LSD_CEGAR_ENGINE:
+                if lsd_exe:
+                    use_cegar = True
+                elif cegar_mode == "on":
+                    raise SystemExit(
+                        "ERROR [--cegar on]: Official LSD 3.5.3 binary ('lsd'/'lsd.exe') not found.\n"
+                        "  Install LSD 3.5.3 (https://eos.univ-reims.fr/LSD/) and set LSD_BIN_DIR or add to PATH,\n"
+                        "  or re-run with --cegar auto / --no-cegar to use Local Joint MILP."
+                    )
+                else:
+                    print(
+                        "[build-fig1a] NOTE: LSD 3.5.3 not found (install LSD 3.5.3 & set LSD_BIN_DIR to unlock "
+                        "global CASE certification); gracefully falling back to Local Joint MILP."
+                    )
+
+            uncov_bonds_fmt = sorted(
+                "-".join(sorted(list(b))) for b in getattr(pm, "uncoverable_internal_bonds", set())
+            )
+            cegar_summary = {
+                "enabled": False,
+                "mode_requested": cegar_mode,
+                "lsd_exe": str(lsd_exe) if lsd_exe else None,
+                "uncoverable_bonds": uncov_bonds_fmt,
+            }
+
+            if eff_mode == "fixed_manual" and md.baseline_hmbc:
+                # Ensure all user-specified baseline edges exist in candidate list
+                fixed_valid = [e for e in md.baseline_hmbc if e in md.raw_hmbc_meta]
+                for fe in fixed_valid:
+                    if fe not in pm.candidate_edges:
+                        pm.candidate_edges.append(fe)
+                        pm.edge_chem_cost.setdefault(fe, 0.0)
+                        pm.edge_direction_cost.setdefault(fe, 0.0)
+                sg = build_scene_geometry(
+                    md, pm.candidate_edges,
+                    allow_explicit_h_adjust=(allow_h_nudge and not eff_lock),
+                    max_curve_cands=14, max_label_cands=8,
+                    show_ring_labels=(bool(pa.get("show_ring_labels", True)) and not (eff_preserve and bool(src_cdx))),
+                )
+                _, cfg_use = make_dual_configs(n_min_strict=len(fixed_valid), delta_n=0)
+                cfg_use.fixed_edges = fixed_valid
+                sol = solve_joint_milp(pm, sg, cfg_use, verbose=False)
+                engine_tag = "JointMILP-v1.1(fixed_manual)"
+            elif use_cegar:
+                sg = build_scene_geometry(
+                    md, pm.candidate_edges,
+                    allow_explicit_h_adjust=(allow_h_nudge and not eff_lock),
+                    max_curve_cands=14, max_label_cands=8,
+                    show_ring_labels=(bool(pa.get("show_ring_labels", True)) and not (eff_preserve and bool(src_cdx))),
+                )
+                cegar_res = solve_joint_milp_cegar(
+                    pm,
+                    sg,
+                    mode=("sol1_compact" if eff_mode == "auto_compact" else "sol2_aesthetic"),
+                    regime="L2_hetero_silent_fixed",
+                    delta_n=4,
+                    max_rounds=6,
+                    warm_start_pure_cegar=True,
+                    verbose=False,
+                )
+                sol = cegar_res.solution
+                cegar_summary.update({
+                    "enabled": True,
+                    "certified_equivalent": bool(cegar_res.certified_equivalent),
+                    "lsd_full_isomers": int(cegar_res.lsd_full.n_solutions),
+                    "lsd_full_capped": bool(cegar_res.lsd_full.capped),
+                    "lsd_full_timed_out": bool(cegar_res.lsd_full.timed_out),
+                    "lsd_final_isomers": int(cegar_res.lsd_final.n_solutions),
+                    "lsd_final_capped": bool(cegar_res.lsd_final.capped),
+                    "n_rounds": int(cegar_res.n_rounds),
+                    "total_cegar_cuts": int(cegar_res.total_cegar_cuts),
+                    "total_wall_s": float(cegar_res.total_wall_s),
+                    "skipped_reason": str(cegar_res.skipped_reason or ""),
+                })
+                engine_tag = "LSD-CEGAR-v1.1"
+            else:
+                pin_strict = solve_pure_pinning(pm, strict=True)
+                sg = build_scene_geometry(
+                    md, pm.candidate_edges,
+                    allow_explicit_h_adjust=(allow_h_nudge and not eff_lock),
+                    max_curve_cands=14, max_label_cands=8,
+                    show_ring_labels=(bool(pa.get("show_ring_labels", True)) and not (eff_preserve and bool(src_cdx))),
+                )
+                cfg1, cfg2 = make_dual_configs(n_min_strict=pin_strict["n_edges"], delta_n=4)
+                cfg_use = cfg1 if eff_mode == "auto_compact" else cfg2
+                sol = solve_joint_milp(pm, sg, cfg_use, verbose=False)
+                engine_tag = "JointMILP-v1.1"
+
+            if eff_preserve and src_cdx and os.path.isfile(src_cdx):
+                export_overlay_cdxml(cdx_in, sg, sol, cdxml_out, pa=pa, highlight_cosy=True, add_carbon_labels=True)
+            else:
+                export_styled_cdxml(sg, sol, cdxml_out, pa=pa, display_cid=str(cid))
+
+            # Single-source sync: propagate MILP/CEGAR-resolved key HMBC edges & audit back to in-memory spec for Excel/Word!
+            spec["fig1a_hmbc"] = [list(e) for e in sol.selected_edges]
+            spec["_cegar_audit"] = cegar_summary
+            audit_payload = {
+                "engine": engine_tag,
+                "mode": eff_mode,
+                "style": style_name,
+                "lock_structure": eff_lock,
+                "preserve_user_style": eff_preserve,
+                "match_audit": md.match_audit,
+                "pinning": sol.pinning_audit,
+                "cegar": cegar_summary,
+                "geom": sol.geom_metrics,
+                "explicit_h_moved": sol.explicit_h_moved,
+                "selected_edges": [list(e) for e in sol.selected_edges],
+                "physical_takeoffs": sorted(f"{c.start_anchor_lbl}->C-{c.edge[1]}" for c in sol.curves),
+                "solve_time_s": cegar_summary.get("total_wall_s", sol.solve_time_s),
+            }
+            (bd / f"Fig1A_{sid}_milp_audit.json").write_text(
+                json.dumps(audit_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+
+            cw, ch = _cdxml_tight_wh(cdxml_out)
+            fig = plt.figure(figsize=(cw / 72.0, ch / 72.0), dpi=600)
+            ax = fig.add_axes([0, 0, 1, 1])
+            render_cdxml_on_ax(ax, cdxml_out, title_text=str(cid), auto_crop=(eff_preserve and bool(src_cdx)))
+            for ext in ("svg", "pdf", "png"):
+                fig.savefig(bd / f"Fig1A_{sid}.{ext}", format=ext, dpi=600, bbox_inches="tight", pad_inches=0.04, facecolor="white")
+            plt.close(fig)
+            gm, pm_a = sol.geom_metrics, sol.pinning_audit
+            cegar_str = ""
+            if cegar_summary.get("enabled"):
+                cegar_str = (
+                    f" | LSD={cegar_summary['lsd_final_isomers']}/{cegar_summary['lsd_full_isomers']} "
+                    f"(cert={cegar_summary['certified_equivalent']}, r={cegar_summary['n_rounds']}, "
+                    f"cuts=+{cegar_summary['total_cegar_cuts']})"
+                )
+                if uncov_bonds_fmt:
+                    cegar_str += f" | BlindBonds={len(uncov_bonds_fmt)}"
+            print(
+                f"[build-fig1a] {engine_tag}({eff_mode}) | Style={style_name} | lock={eff_lock} | overlay={eff_preserve} | "
+                f"{gm['n_edges']} HMBC | Pin={pm_a['bonds_covered']}/{pm_a['bonds_total']}b,{pm_a['isomers_falsified']}/{pm_a['isomers_total']}iso"
+                f"{cegar_str} | Cross={gm['shaft_crossings']} Head={gm['head_head_clashes']+gm['head_shaft_clashes']} "
+                f"HeadBond={gm['head_bond_hits']} BondX={gm['bond_crossings']} Lbl={gm['label_hits']} | "
+                f"{cegar_summary.get('total_wall_s', sol.solve_time_s)}s -> {cdxml_out}"
+            )
+            return cdxml_out
+    elif not HAS_HMBC_MILP_ENGINE and not legacy_fig1a:
+        print(f"[build-fig1a] NOTE: Joint MILP engine unavailable ({_HMBC_MILP_IMPORT_ERR}); falling back to legacy heuristic router.")
+
+    pts, bonds, elems, nhyds = get_2d_geometry(spec, bond_len=pa["bond_length_pt"])
+
+    # Normalize origin with generous outer-perimeter margin
+    all_xy = np.array(list(pts.values()))
+    mn = all_xy.min(axis=0)
+    OX, OY = 46.0, 42.0
+    for k in pts: pts[k] = pts[k] - mn + np.array([OX, OY])
+    max_x = max(p[0] for p in pts.values()); max_y = max(p[1] for p in pts.values())
+    mol_ctr = np.mean(list(pts.values()), axis=0)
+    CANVAS_W = max_x + 74.0; CANVAS_H = max_y + 44.0
+
+    # Precompute molecular obstacles so HMBC curves avoid crossing bonds, heteroatoms, and ring interiors!
+    obs_bonds = [(pts[a], pts[b], a, b) for a, b, _, _ in bonds]
+    mol_top, _ = build_labeled_mol(spec)
+    ring_centers = []
+    for r_atoms in mol_top.GetRingInfo().AtomRings():
+        r_lbls = [mol_top.GetAtomWithIdx(idx).GetProp("jnp") for idx in r_atoms]
+        r_pts = [pts[l] for l in r_lbls if l in pts]
+        if len(r_pts) >= 3:
+            ring_centers.append(np.mean(r_pts, axis=0))
+    if spec.get("ring_labels"):
+        for _, members in spec["ring_labels"].items():
+            valid = [pts[m] for m in members if m in pts]
+            if valid:
+                ring_centers.append(np.mean(valid, axis=0))
+    het_obs = [(k, pts[k], 5.6 if elems[k] != 1 else 4.2) for k in pts if elems[k] != 6]
+    all_atom_obs = [(k, pts[k]) for k in pts]
+
+    def _pt_seg_dist(p, a, b):
+        v = b - a; l2 = float(np.dot(v, v))
+        t = 0.0 if l2 < 1e-6 else max(0.0, min(1.0, float(np.dot(p - a, v)) / l2))
+        return float(np.linalg.norm(p - (a + t * v)))
+
+    # Auto compact initial bulges + full-obstacle Bezier deconflictor + 2-opt crossing untangler!
+    hmbc_list = [tuple(x) for x in spec["fig1a_hmbc"]]
+    ov_bulges = overrides.get("fig1a_hmbc_bulges", {})
+    b_opt: dict[tuple[str, str], float] = {}
+    for src, dst in hmbc_list:
+        k_str = f"{src}->{dst}"
+        if k_str in ov_bulges:
+            b_opt[(src, dst)] = float(ov_bulges[k_str])
+        else:
+            p0, p3 = pts[src], pts[dst]
+            dv = p3 - p0; L = np.linalg.norm(dv)
+            n = np.array([dv[1], -dv[0]]) / (L + 1e-9)
+            mid = 0.5 * (p0 + p3)
+            sgn = 1.0 if np.dot(mid - mol_ctr, n) >= 0 else -1.0
+            b_opt[(src, dst)] = sgn * min(8.5, max(3.6, 0.24 * L))
+
+    def _make_one_curve(src, dst, bulge_val):
+        p0, p3 = pts[src], pts[dst]; L = np.linalg.norm(p3 - p0)
+        ts = 5.6 if elems[src] != 6 else (3.1 if L > 14 else 2.2)
+        te = 5.2 if elems[dst] != 6 else (3.3 if L > 14 else 2.4)
+        s0, c1, c2, s3, arr = bezier_pts(p0, p3, bulge_val, ts, te, n=19)
+        bbox = (float(arr[:, 0].min()), float(arr[:, 0].max()), float(arr[:, 1].min()), float(arr[:, 1].max()))
+        return (src, dst, s0, c1, c2, s3, arr, bbox)
+
+    def _compact_cost(b_val, L):
+        ab = abs(b_val)
+        return 0.38 * ab + 0.045 * (ab * ab) / max(L, 12.0)
+
+    def _curves_cross(item_i, item_j):
+        bi, bj = item_i[7], item_j[7]
+        if bi[1] < bj[0] or bj[1] < bi[0] or bi[3] < bj[2] or bj[3] < bi[2]:
+            return False
+        a_i, a_j = item_i[6], item_j[6]
+        for m1 in range(len(a_i) - 1):
+            p1, p2 = a_i[m1], a_i[m1 + 1]
+            x1_lo, x1_hi = (p1[0], p2[0]) if p1[0] <= p2[0] else (p2[0], p1[0])
+            y1_lo, y1_hi = (p1[1], p2[1]) if p1[1] <= p2[1] else (p2[1], p1[1])
+            if x1_hi < bj[0] or x1_lo > bj[1] or y1_hi < bj[2] or y1_lo > bj[3]:
+                continue
+            for m2 in range(len(a_j) - 1):
+                q1, q2 = a_j[m2], a_j[m2 + 1]
+                if max(q1[0], q2[0]) < x1_lo or min(q1[0], q2[0]) > x1_hi or max(q1[1], q2[1]) < y1_lo or min(q1[1], q2[1]) > y1_hi:
+                    continue
+                if _segments_intersect(p1, p2, q1, q2):
+                    return True
+        return False
+
+    def _shared_dst_braided(item_i, item_j):
+        if item_i[1] != item_j[1]:
+            return False
+        pd = pts[item_i[1]]
+        vi_s = pts[item_i[0]] - pd; vj_s = pts[item_j[0]] - pd
+        phi_i = math.atan2(vi_s[1], vi_s[0]); phi_j = math.atan2(vj_s[1], vj_s[0])
+        dphi = math.atan2(math.sin(phi_j - phi_i), math.cos(phi_j - phi_i))
+        if abs(dphi) < 0.08 or abs(dphi) > 2.1:
+            return False
+        vi_a = item_i[4] - pd; vj_a = item_j[4] - pd
+        psi_i = math.atan2(vi_a[1], vi_a[0]); psi_j = math.atan2(vj_a[1], vj_a[0])
+        dpsi = math.atan2(math.sin(psi_j - psi_i), math.cos(psi_j - psi_i))
+        return (dphi * dpsi) < -0.02
+
+    def _curve_obstacle_cost(item):
+        src, dst, s0, c1, c2, s3, arr, _ = item
+        inner = arr[2:-2]
+        cost = 0.0
+        # 1. Penalize crossing or hugging chemical bonds
+        for ba, bb, ka, kb in obs_bonds:
+            incident = (ka in (src, dst) or kb in (src, dst))
+            if not incident:
+                for m_i in range(len(arr) - 1):
+                    if _segments_intersect(arr[m_i], arr[m_i + 1], ba, bb):
+                        cost += 14.0
+                        break
+                dmin = min(_pt_seg_dist(q, ba, bb) for q in inner)
+                if dmin < 2.5:
+                    cost += (2.5 - dmin) * 3.0
+            else:
+                mid_sub = arr[5:-5]
+                dmin_m = min(_pt_seg_dist(q, ba, bb) for q in mid_sub)
+                if dmin_m < 2.0:
+                    cost += (2.0 - dmin_m) * 4.2
+        # 2. Penalize crossing heteroatom labels & non-endpoint atom vertices
+        for kh, ph, rad_h in het_obs:
+            if kh in (src, dst):
+                continue
+            dmin = float(np.min(np.linalg.norm(inner - ph, axis=1)))
+            if dmin < rad_h:
+                cost += (rad_h - dmin) * 4.0
+        for ka, pa_xy in all_atom_obs:
+            if ka in (src, dst):
+                continue
+            dmin = float(np.min(np.linalg.norm(inner - pa_xy, axis=1)))
+            if dmin < 3.4:
+                cost += (3.4 - dmin) * 2.4
+        # 3. Gently penalize cutting straight across ring interiors / ring labels
+        mid_pt = arr[len(arr) // 2]
+        for rc in ring_centers:
+            dr = float(np.linalg.norm(mid_pt - rc))
+            if dr < 7.0:
+                cost += (7.0 - dr) * 1.0
+        return cost
+
+    def _pair_cost(item_i, item_j):
+        bi, bj = item_i[7], item_j[7]
+        if bi[1] + 3.2 < bj[0] or bj[1] + 3.2 < bi[0] or bi[3] + 3.2 < bj[2] or bj[3] + 3.2 < bi[2]:
+            return 0.0
+        pi, pj = item_i[6][2:-2], item_j[6][2:-2]
+        D = np.linalg.norm(pi[:, None, :] - pj[None, :, :], axis=2)
+        pen = 0.0
+        dmin = float(D.min())
+        if dmin < 2.6:
+            cf = float(np.mean(D.min(axis=1) < 2.4))
+            pen += cf * 20.0 + (2.6 - dmin) * 3.0
+        # Full-segment curve-curve crossing detection (high penalty prevents X-crossings!)
+        if _curves_cross(item_i, item_j):
+            pen += 32.0
+        # Shared-target cyclic fan-order check (prevents braiding when multiple arrows converge on one carbon)
+        if _shared_dst_braided(item_i, item_j):
+            pen += 18.0
+        if item_i[1] == item_j[1]:
+            td = float(np.linalg.norm(item_i[5] - item_j[5]))
+            if td < 3.0:
+                pen += (3.0 - td) * 5.0
+        return pen
+
+    # Coordinate-descent global optimization across ALL unpinned HMBC arrows (compact arcs first!)
+    cd = [_make_one_curve(s, d, b_opt[(s, d)]) for s, d in hmbc_list]
+    cand_bulges = [-12.2, -9.8, -7.8, -6.2, -4.8, -3.6, -2.6, 2.6, 3.6, 4.8, 6.2, 7.8, 9.8, 12.2]
+    for _ in range(3):
+        changed = False
+        for idx_i, (src, dst) in enumerate(hmbc_list):
+            if f"{src}->{dst}" in ov_bulges:
+                continue
+            L = float(np.linalg.norm(pts[dst] - pts[src]))
+            cur_b = b_opt[(src, dst)]
+            best_b = cur_b
+            best_c = _curve_obstacle_cost(cd[idx_i]) + sum(_pair_cost(cd[idx_i], cd[j]) for j in range(len(cd)) if j != idx_i) + _compact_cost(cur_b, L)
+            max_b = max(6.5, min(12.5, 0.50 * L))
+            for cand in cand_bulges:
+                if abs(cand) > max_b:
+                    continue
+                trial = _make_one_curve(src, dst, cand)
+                c_val = _curve_obstacle_cost(trial) + sum(_pair_cost(trial, cd[j]) for j in range(len(cd)) if j != idx_i) + _compact_cost(cand, L)
+                if c_val < best_c - 0.12:
+                    best_c, best_b, cd[idx_i] = c_val, cand, trial
+            if best_b != cur_b:
+                b_opt[(src, dst)] = best_b
+                changed = True
+        if not changed:
+            break
+
+    # 2-opt crossing/braid pair untangler (escapes swapped-side local minima such as C-20/C-23 -> C-5!)
+    pair_grid = (-11.0, -8.2, -6.0, -4.2, -2.8, 2.8, 4.2, 6.0, 8.2, 11.0)
+    for _ in range(2):
+        swapped_any = False
+        n_c = len(cd)
+        for i in range(n_c):
+            si, di = hmbc_list[i]
+            if f"{si}->{di}" in ov_bulges:
+                continue
+            for j in range(i + 1, n_c):
+                sj, dj = hmbc_list[j]
+                if f"{sj}->{dj}" in ov_bulges:
+                    continue
+                if not (_curves_cross(cd[i], cd[j]) or _shared_dst_braided(cd[i], cd[j])):
+                    continue
+                Li = float(np.linalg.norm(pts[di] - pts[si]))
+                Lj = float(np.linalg.norm(pts[dj] - pts[sj]))
+                max_bi = max(6.5, min(12.5, 0.50 * Li))
+                max_bj = max(6.5, min(12.5, 0.50 * Lj))
+                bi0, bj0 = b_opt[(si, di)], b_opt[(sj, dj)]
+                others = [k for k in range(n_c) if k != i and k != j]
+                # Precompute single + other-pair costs for candidate bulges of i and j
+                ci_list = []
+                for bi in pair_grid:
+                    if abs(bi) > max_bi: continue
+                    ti = _make_one_curve(si, di, bi)
+                    sc_i = _curve_obstacle_cost(ti) + _compact_cost(bi, Li) + sum(_pair_cost(ti, cd[k]) for k in others)
+                    ci_list.append((bi, ti, sc_i))
+                cj_list = []
+                for bj in pair_grid:
+                    if abs(bj) > max_bj: continue
+                    tj = _make_one_curve(sj, dj, bj)
+                    sc_j = _curve_obstacle_cost(tj) + _compact_cost(bj, Lj) + sum(_pair_cost(tj, cd[k]) for k in others)
+                    cj_list.append((bj, tj, sc_j))
+                cur_tot = (_curve_obstacle_cost(cd[i]) + _compact_cost(bi0, Li)
+                           + _curve_obstacle_cost(cd[j]) + _compact_cost(bj0, Lj)
+                           + _pair_cost(cd[i], cd[j])
+                           + sum(_pair_cost(cd[i], cd[k]) + _pair_cost(cd[j], cd[k]) for k in others))
+                best_tot, best_pair = cur_tot, None
+                for bi, ti, sc_i in ci_list:
+                    for bj, tj, sc_j in cj_list:
+                        tot = sc_i + sc_j + _pair_cost(ti, tj)
+                        if tot < best_tot - 0.5:
+                            best_tot = tot
+                            best_pair = (bi, ti, bj, tj)
+                if best_pair is not None:
+                    bi_n, ti_n, bj_n, tj_n = best_pair
+                    b_opt[(si, di)] = bi_n; cd[i] = ti_n
+                    b_opt[(sj, dj)] = bj_n; cd[j] = tj_n
+                    swapped_any = True
+        if not swapped_any:
+            break
+    cd_final = [_make_one_curve(s, d, b_opt[(s, d)]) for s, d in hmbc_list]
+
+    # Assemble CDXML
+    c_hmbc = hex_to_rgb01(pa["hmbc_color"])
+    c_cosy = hex_to_rgb01(pa["cosy_color"])
+    c_num  = hex_to_rgb01(pa["carbon_num_color"])
+    c_ring = hex_to_rgb01(pa["ring_label_color"])
+    cosy_set = {frozenset(x) for x in spec["fig1a_cosy"]}
+    uid, zid = [200], [1]
+    nid_next = lambda: (uid.__setitem__(0, uid[0] + 1) or uid[0])
+    z_next = lambda: (zid.__setitem__(0, zid[0] + 1) or zid[0])
+    els = []
+
+    # Optional ring labels
+    ring_pts = []
+    if pa.get("show_ring_labels", True) and spec.get("ring_labels"):
+        for rlbl, members in spec["ring_labels"].items():
+            valid = [pts[m] for m in members if m in pts]
+            if not valid: continue
+            ctr = np.mean(valid, axis=0)
+            ring_pts.append(ctr)
+            els.append(f'  <t id="{nid_next()}" p="{ctr[0]:.2f} {ctr[1]+3.5:.2f}" Z="{z_next()}" IgnoreWarnings="yes" CaptionJustification="Center" Justification="Center" LineHeight="auto"><s font="3" size="{pa["ring_label_size_pt"]:.1f}" color="7" face="1">{rlbl}</s></t>')
+
+    # Fragment
+    fid = nid_next(); node_ids = {}; flines = [f'  <fragment id="{fid}">']
+    pt_el_sym = {1:"H", 7:"N", 8:"O", 9:"F", 15:"P", 16:"S", 17:"Cl", 35:"Br", 53:"I"}
+    adj_pts: dict[str, list[np.ndarray]] = {k: [] for k in pts}
+    for j1, j2, _, _ in bonds:
+        adj_pts[j1].append(pts[j2]); adj_pts[j2].append(pts[j1])
+    for k, xy in pts.items():
+        nid = nid_next(); node_ids[k] = nid; z = z_next(); el = elems[k]
+        if el == 6:
+            flines.append(f'    <n id="{nid}" p="{xy[0]:.2f} {xy[1]:.2f}" Z="{z}"/>')
+        else:
+            sym = pt_el_sym.get(el, "X")
+            nh = nhyds.get(k, 0)
+            txt_lbl = sym if nh == 0 else (f"{sym}H" if nh == 1 else f"{sym}H{nh}")
+            # Left/Right justification based on neighbor direction
+            js = "Center"
+            if adj_pts[k]:
+                dx_n = float(np.mean([p[0] for p in adj_pts[k]]) - xy[0])
+                js = "Right" if dx_n > 3.0 else ("Left" if dx_n < -3.0 else "Center")
+            if js == "Right" and nh >= 1:
+                txt_lbl = f"H{sym}" if nh == 1 else f"H{nh}{sym}"
+            face_attr = ' face="1"' if (pa["heteroatom_bold"] or el == 1) else ""
+            sz_lbl = pa["explicit_h_size_pt"] if el == 1 else pa["heteroatom_size_pt"]
+            nh_attr = f' NumHydrogens="{nh}"' if nh > 0 else ""
+            flines.append(
+                f'    <n id="{nid}" p="{xy[0]:.2f} {xy[1]:.2f}" Z="{z}" Element="{el}"{nh_attr}>'
+                f'<t id="{nid_next()}" p="{xy[0]:.2f} {xy[1]:.2f}" LabelJustification="{js}" Justification="{js}">'
+                f'<s font="3" size="{sz_lbl:.1f}" color="3"{face_attr}>{txt_lbl}</s></t></n>'
+            )
+    for j1, j2, ord_s, disp in bonds:
+        is_c = frozenset((j1, j2)) in cosy_set
+        oa = f' Order="{ord_s}"' if ord_s != "1" else ""
+        # JACS/JNP convention: COSY bonds ALWAYS render as solid Bold lines (overriding stereo wedges/hashes)
+        da = ' Display="Bold" color="5"' if is_c else (f' Display="{disp}"' if disp else "")
+        flines.append(f'    <b id="{nid_next()}" Z="{z_next()}" B="{node_ids[j1]}" E="{node_ids[j2]}"{oa}{da}/>')
+    flines.append("  </fragment>")
+    els.append("\n".join(flines))
+
+    # HMBC arrows
+    arrow_samples = []
+    arrow_heads = []
+    hs = int(pa["hmbc_head_size"]); lw_h = float(pa["hmbc_line_width_pt"])
+    for _, _, s0, c1, c2, s3, arr, _ in cd_final:
+        arrow_samples.extend(arr)
+        te_v = s3 - c2; nt_v = float(np.linalg.norm(te_v))
+        u_tip = (te_v / nt_v) if nt_v > 1e-6 else np.array([1.0, 0.0])
+        arrow_heads.append(s3)
+        arrow_heads.append(s3 - u_tip * 1.6)
+        ps = f"{s0[0]:.2f} {s0[1]:.2f} {s0[0]:.2f} {s0[1]:.2f} {c1[0]:.2f} {c1[1]:.2f} {c2[0]:.2f} {c2[1]:.2f} {s3[0]:.2f} {s3[1]:.2f} {s3[0]:.2f} {s3[1]:.2f}"
+        els.append(f'  <curve id="{nid_next()}" Z="{z_next()}" CurvePoints="{ps}" FillType="None" LineWidth="{lw_h:.2f}" color="4" ArrowheadHead="Full" ArrowheadType="Solid" HeadSize="{hs}" ArrowheadCenterSize="{int(hs*0.86)}" ArrowheadWidth="{int(hs*0.30)}"/>')
+
+    # Snug, arrow-avoiding vertex-hugging atom numbering (rectangular bbox check vs HMBC shafts, arrowheads, and bonds!)
+    bond_segs = [(pts[a], pts[b], 1.25 if ord_s in ("2", "3") else 0.0) for a, b, ord_s, _ in bonds]
+    het_pts = [pts[k] for k in pts if elems[k] != 6]
+    all_heavy_map = {k: pts[k] for k in pts if elems[k] != 1}
+    arr_np = np.array(arrow_samples) if arrow_samples else np.zeros((0, 2))
+    head_np = np.array(arrow_heads) if arrow_heads else np.zeros((0, 2))
+    ov_lbls = overrides.get("fig1a_label_offsets", {})
+    num_sz = float(pa["carbon_num_size_pt"])
+    placed = []  # (cx, cy, hw, hh)
+    def pt_seg(p, a, b):
+        v = b - a; l2 = np.dot(v, v)
+        t = 0.0 if l2 < 1e-6 else max(0.0, min(1.0, np.dot(p - a, v) / l2))
+        return float(np.linalg.norm(p - (a + t * v)))
+
+    # Number all carbons, plus any ring heteroatom explicitly assigned a pure-numeric position label (e.g. '1', "2'")
+    num_targets = [
+        k for k in pts
+        if elems[k] == 6 or (elems[k] not in (1, 6) and bool(re.match(r"^\d+['′]?$", k)))
+    ]
+    for ck in num_targets:
+        p = pts[ck]
+        disp_ck = ck.replace("'", "′")
+        hw_b = max(1.9, len(disp_ck) * num_sz * 0.29)
+        hh_b = num_sz * 0.44
+        if ck in ov_lbls:
+            best_xy = p + np.array(ov_lbls[ck], float)
+        else:
+            # Exterior bisector direction away from incident bonds (natural ChemDraw vertex corner!)
+            nbs_xy = adj_pts.get(ck, [])
+            ext_dir = None
+            if nbs_xy:
+                u_sum = np.zeros(2, float)
+                for q in nbs_xy:
+                    dv = q - p; ln = float(np.linalg.norm(dv))
+                    if ln > 1e-4:
+                        u_sum += dv / ln
+                un = float(np.linalg.norm(u_sum))
+                if un > 0.15:
+                    ext_dir = -u_sum / un
+            other_pts = [v for ok, v in all_heavy_map.items() if ok != ck]
+            # Multi-char labels (e.g. '6-OCH3') sit slightly farther than short digits ('1', '14')
+            extra_r = 2.6 if len(ck) >= 4 else (0.9 if elems[ck] != 6 else 0.0)
+            rad_grid = (4.2 + extra_r, 5.1 + extra_r, 6.1 + extra_r, 7.2 + extra_r, 8.2 + extra_r)
+            best_sc, best_xy = -1e9, p + np.array([4.8, -3.2])
+            for rad in rad_grid:
+                for ang in range(0, 360, 12):
+                    th = math.radians(ang)
+                    u_dir = np.array([math.cos(th), math.sin(th)])
+                    # Account for wide multi-digit labels horizontally so text edge clears vertex cleanly
+                    eff_r = rad + abs(u_dir[0]) * max(0.0, hw_b - 2.2) * 0.55
+                    cand = p + eff_r * u_dir
+                    cx, cy = float(cand[0]), float(cand[1])
+                    # 1. Clearance from chemical bonds (check center + left/right corners of text box; extra margin for double/triple bonds)
+                    db = min(
+                        min(pt_seg(cand, s1, s2),
+                            pt_seg(np.array([cx - hw_b * 0.7, cy]), s1, s2),
+                            pt_seg(np.array([cx + hw_b * 0.7, cy]), s1, s2)) - b_extra
+                        for s1, s2, b_extra in bond_segs
+                    )
+                    # 2. Exact rectangular text-box clearance from HMBC curve shafts AND arrowheads!
+                    if len(arr_np):
+                        dx_a = np.maximum(0.0, np.abs(arr_np[:, 0] - cx) - hw_b)
+                        dy_a = np.maximum(0.0, np.abs(arr_np[:, 1] - cy) - hh_b)
+                        da_box = float(np.min(np.hypot(dx_a, dy_a)))
+                    else:
+                        da_box = 99.0
+                    if len(head_np):
+                        dx_h = np.maximum(0.0, np.abs(head_np[:, 0] - cx) - hw_b)
+                        dy_h = np.maximum(0.0, np.abs(head_np[:, 1] - cy) - hh_b)
+                        dh_tip = float(np.min(np.hypot(dx_h, dy_h)))
+                    else:
+                        dh_tip = 99.0
+                    arr_pen = max(0.0, 1.8 - da_box) * 4.5 + max(0.0, 2.6 - dh_tip) * 5.8
+                    # 3. Clearance from heteroatoms, ring labels, and other placed numbers
+                    dh = min((np.linalg.norm(cand - q) for q in het_pts if np.linalg.norm(q - p) > 1e-3), default=99.0) - (3.2 + hw_b * 0.35)
+                    dr = min((np.linalg.norm(cand - q) for q in ring_pts), default=99.0) - (2.6 + hw_b * 0.30)
+                    lbl_pen = 0.0
+                    for px_l, py_l, phw, phh in placed:
+                        ov_x = (hw_b + phw + 1.0) - abs(cx - px_l)
+                        ov_y = (hh_b + phh + 0.8) - abs(cy - py_l)
+                        if ov_x > 0 and ov_y > 0:
+                            lbl_pen += 8.0 + min(ov_x, ov_y) * 3.0
+                    # 4. Hard ownership guard: label MUST stay closer to its own atom than to any other heavy atom!
+                    d_other = min((float(np.linalg.norm(cand - q)) for q in other_pts), default=99.0)
+                    own_pen = 0.0 if eff_r < 0.88 * d_other else (eff_r - 0.88 * d_other) * 4.5 + 4.0
+                    bis_bonus = (0.75 * float(np.dot(u_dir, ext_dir))) if ext_dir is not None else 0.0
+                    # Strong proximity preference + explicit arrow/arrowhead avoidance!
+                    clear_sc = min(db, dh, dr, da_box + 1.4)
+                    sc = min(clear_sc, 3.8) + 0.16 * max(0.0, clear_sc - 3.8) + bis_bonus - 0.72 * (rad - rad_grid[0]) - arr_pen - lbl_pen - own_pen
+                    if sc > best_sc:
+                        best_sc, best_xy = sc, cand
+        placed.append((float(best_xy[0]), float(best_xy[1]), hw_b, hh_b))
+        els.append(f'  <t id="{nid_next()}" p="{best_xy[0]:.2f} {best_xy[1] + num_sz * 0.34:.2f}" Z="{z_next()}" IgnoreWarnings="yes" CaptionJustification="Center" Justification="Center" LineHeight="auto"><s font="3" size="{num_sz:.1f}" color="6">{disp_ck}</s></t>')
+
+    # Legend + Title
+    lx, ly = CANVAS_W - 64.0, 20.0
+    ps_l = f"{lx:.2f} {ly:.2f} {lx:.2f} {ly:.2f} {lx:.2f} {ly:.2f} {lx+18:.2f} {ly:.2f} {lx+18:.2f} {ly:.2f} {lx+18:.2f} {ly:.2f}"
+    els.append(f'  <curve id="{nid_next()}" Z="{z_next()}" CurvePoints="{ps_l}" FillType="None" LineWidth="{pa["bold_width_pt"]:.2f}" color="5"/>')
+    els.append(f'  <t id="{nid_next()}" p="{lx+23:.2f} {ly+3:.2f}" Z="{z_next()}" IgnoreWarnings="yes" CaptionJustification="Left" Justification="Left" LineHeight="auto"><s font="3" size="9.0" color="3" face="1">COSY</s></t>')
+    s0l, c1l, c2l, s3l, _ = bezier_pts(np.array([lx, ly + 16.0]), np.array([lx + 18.0, ly + 16.0]), 4.2, 0.0, 0.0)
+    ps_h = f"{s0l[0]:.2f} {s0l[1]:.2f} {s0l[0]:.2f} {s0l[1]:.2f} {c1l[0]:.2f} {c1l[1]:.2f} {c2l[0]:.2f} {c2l[1]:.2f} {s3l[0]:.2f} {s3l[1]:.2f} {s3l[0]:.2f} {s3l[1]:.2f}"
+    els.append(f'  <curve id="{nid_next()}" Z="{z_next()}" CurvePoints="{ps_h}" FillType="None" LineWidth="{lw_h:.2f}" color="4" ArrowheadHead="Full" ArrowheadType="Solid" HeadSize="{hs}" ArrowheadCenterSize="{int(hs*0.86)}" ArrowheadWidth="{int(hs*0.30)}"/>')
+    els.append(f'  <t id="{nid_next()}" p="{lx+23:.2f} {ly+19:.2f}" Z="{z_next()}" IgnoreWarnings="yes" CaptionJustification="Left" Justification="Left" LineHeight="auto"><s font="3" size="9.0" color="3" face="1">HMBC</s></t>')
+    els.append(f'  <t id="{nid_next()}" p="{0.5*(OX+max_x):.2f} {max_y+28:.2f}" Z="{z_next()}" IgnoreWarnings="yes" CaptionJustification="Center" Justification="Center" LineHeight="auto"><s font="3" size="10.5" color="3" face="1">{cid}</s></t>')
+
+    xml = f'''<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >
+<CDXML CreationProgram="np-nmr-pub-kit-v1.0"
+ BondLength="{pa["bond_length_pt"]:.1f}" BondSpacing="18" ChainAngle="120"
+ LineWidth="{pa["line_width_pt"]:.2f}" BoldWidth="{pa["bold_width_pt"]:.1f}" MarginWidth="1.6" HashSpacing="2.5"
+ LabelFont="3" LabelSize="10" CaptionFont="3" CaptionSize="10"
+ BoundingBox="0 0 {CANVAS_W:.0f} {CANVAS_H:.0f}">
+<colortable>
+  <color r="1.00" g="1.00" b="1.00"/>
+  <color r="0.00" g="0.00" b="0.00"/>
+  <color r="{c_hmbc[0]:.3f}" g="{c_hmbc[1]:.3f}" b="{c_hmbc[2]:.3f}"/>
+  <color r="{c_cosy[0]:.3f}" g="{c_cosy[1]:.3f}" b="{c_cosy[2]:.3f}"/>
+  <color r="{c_num[0]:.3f}" g="{c_num[1]:.3f}" b="{c_num[2]:.3f}"/>
+  <color r="{c_ring[0]:.3f}" g="{c_ring[1]:.3f}" b="{c_ring[2]:.3f}"/>
+</colortable>
+<fonttable>
+  <font id="3" charset="iso-8859-1" name="Arial"/>
+  <font id="4" charset="iso-8859-1" name="Times New Roman"/>
+</fonttable>
+<page id="1" BoundingBox="0 0 {CANVAS_W:.0f} {CANVAS_H:.0f}" Width="{CANVAS_W:.0f}" Height="{CANVAS_H:.0f}" HeaderPosition="36" FooterPosition="36" PrintTrimMarks="yes" HeightPages="1" WidthPages="1">
+''' + "\n".join(els) + "\n</page>\n</CDXML>\n"
+
+    cdxml_out = out_dir / f"{sid}_Fig1A_COSY_HMBC.cdxml"
+    cdxml_out.write_text(xml, encoding="utf-8")
+
+    # Export pure-vector SVG, PDF, and 600-dpi PNG into _build/
+    fig = plt.figure(figsize=(CANVAS_W / 72.0, CANVAS_H / 72.0), dpi=600)
+    ax = fig.add_axes([0, 0, 1, 1])
+    render_cdxml_on_ax(ax, cdxml_out, title_text=cid)
+    for ext in ("svg", "pdf", "png"):
+        fig.savefig(bd / f"Fig1A_{sid}.{ext}", format=ext, dpi=600, bbox_inches="tight", pad_inches=0.04)
+    plt.close(fig)
+    print(f"[build-fig1a] Style={style_name} -> {cdxml_out}")
+    return cdxml_out
+
+
+# ==============================================================================
+# SUBCOMMAND 4: RENDER-3D (PYMOL 600 DPI + AUTOMATIC PURE-PYTHON FALLBACK!)
+# ==============================================================================
+def fallback_python_3d_render(mol_h, atom_names, keep_hs, R_cam, pymol_colors, png_out: Path, coords_out: Path, width=2400, height=2100):
+    """Zero-PyMOL pure-Python shaded 3D ball-and-stick fallback renderer."""
+    conf = mol_h.GetConformer()
+    coords = {atom_names[i]: np.array([conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z]) for i in range(mol_h.GetNumAtoms())}
+    all_pts = np.array(list(coords.values()))
+    ctr = 0.5 * (all_pts.min(axis=0) + all_pts.max(axis=0))
+    proj_c = {k: R_cam @ (v - ctr) for k, v in coords.items()}
+    max_x = max(abs(p[0]) for p in proj_c.values()) + 2.1
+    max_y = max(abs(p[1]) for p in proj_c.values()) + 2.1
+    half_h = max(max_y, max_x / (width / height))
+    cam_dist = half_h / math.tan(math.radians(10.0))
+    vdw = {"C": 1.70, "H": 1.20, "O": 1.52, "N": 1.55, "Br": 1.85, "Cl": 1.75, "F": 1.47, "S": 1.80, "P": 1.80}
+    keep_set = set(keep_hs)
+    atom_2d = {}
+    for i, at in enumerate(mol_h.GetAtoms()):
+        nm = atom_names[i]; pc = proj_c[nm]; zc = pc[2] - cam_dist
+        hh = (-zc) * math.tan(math.radians(10.0))
+        px = width * 0.5 + (pc[0] / hh) * (height * 0.5)
+        py = height * 0.5 - (pc[1] / hh) * (height * 0.5)
+        rpx = (vdw.get(at.GetSymbol(), 1.5) * 0.22 / hh) * (height * 0.5)
+        atom_2d[nm] = {"elem": at.GetSymbol(), "px": round(float(px), 2), "py": round(float(py), 2), "z_cam": round(float(zc), 4), "r_px": round(float(rpx), 2)}
+
+    fig = plt.figure(figsize=(width / 600.0, height / 600.0), dpi=600, facecolor="none")
+    ax = fig.add_axes([0, 0, 1, 1], facecolor="none")
+    vis = [at.GetAtomicNum() != 1 or atom_names[i] in keep_set for i, at in enumerate(mol_h.GetAtoms())]
+    items = []
+    for b in mol_h.GetBonds():
+        i, j = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        if vis[i] and vis[j]:
+            a1, a2 = atom_2d[atom_names[i]], atom_2d[atom_names[j]]
+            items.append(("b", 0.5 * (a1["z_cam"] + a2["z_cam"]), a1, a2, max(1, int(round(b.GetBondTypeAsDouble())))))
+    for i, at in enumerate(mol_h.GetAtoms()):
+        if vis[i]:
+            a1 = atom_2d[atom_names[i]]
+            items.append(("a", a1["z_cam"], a1, None, 0))
+    items.sort(key=lambda x: x[1])
+    for tp, _, a1, a2, bo in items:
+        if tp == "b":
+            c1 = pymol_colors.get(a1["elem"], [0.65, 0.65, 0.65]); c2 = pymol_colors.get(a2["elem"], [0.65, 0.65, 0.65])
+            lw = 2.0 if "H" in (a1["elem"], a2["elem"]) else 3.0
+            xm, ym = 0.5 * (a1["px"] + a2["px"]), 0.5 * (a1["py"] + a2["py"])
+            ax.plot([a1["px"], a2["px"]], [a1["py"], a2["py"]], color="#2A2A2A", lw=lw + 1.0, solid_capstyle="round")
+            ax.plot([a1["px"], xm], [a1["py"], ym], color=c1, lw=lw, solid_capstyle="round")
+            ax.plot([xm, a2["px"]], [ym, a2["py"]], color=c2, lw=lw, solid_capstyle="round")
+        else:
+            c1 = pymol_colors.get(a1["elem"], [0.65, 0.65, 0.65])
+            ax.add_patch(mpatches.Circle((a1["px"], a1["py"]), a1["r_px"], facecolor=c1, edgecolor="#2A2A2A", lw=0.6))
+            hi = [min(1.0, v + 0.35) for v in c1]
+            ax.add_patch(mpatches.Circle((a1["px"] - 0.28 * a1["r_px"], a1["py"] - 0.28 * a1["r_px"]), 0.38 * a1["r_px"], facecolor=hi, edgecolor="none", alpha=0.8))
+    ax.set_xlim(0, width); ax.set_ylim(height, 0); ax.set_aspect("equal"); ax.axis("off")
+    fig.savefig(png_out, dpi=600, transparent=True)
+    plt.close(fig)
+    coords_out.write_text(json.dumps({"renderer": "python-fallback", "width": width, "height": height, "dpi": 600, "R_cam": R_cam.tolist(), "origin": ctr.tolist(), "atoms": atom_2d}, indent=2), encoding="utf-8")
+
+
+def resolve_noesy_3d_atoms(spec: dict, mol_h: Chem.Mol, atom_names: list[str], jnp_to_3d_heavy: dict[str, int], n_beta: np.ndarray) -> tuple[list[dict], list[str]]:
+    """Map every fig1b_noesy entry to concrete MOL2 H atom names + selective keep_hs list.
+
+    Enforces consistent 1-to-1 bijection for diastereotopic CH2 pairs (e.g. H-10a / H-10b)
+    when h1_face/h2_face are omitted, preventing duplicate arrows on the same 3D H atom.
+    """
+    conf = mol_h.GetConformer()
+    pos3 = lambda i: np.array([conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z])
+    name_to_idx = {nm: i for i, nm in enumerate(atom_names)}
+
+    def h_candidates(atom_lbl: str, face: str | None) -> list[int]:
+        # Allow explicit CIF H name directly
+        safe_nm = atom_lbl.replace("'", "p")
+        if safe_nm in name_to_idx and mol_h.GetAtomWithIdx(name_to_idx[safe_nm]).GetAtomicNum() == 1:
+            return [name_to_idx[safe_nm]]
+        hvy_idx = jnp_to_3d_heavy.get(atom_lbl)
+        if hvy_idx is None:
+            raise SystemExit(f"ERROR: NOESY atom '{atom_lbl}' not found in molecule!")
+        hs = [nb.GetIdx() for nb in mol_h.GetAtomWithIdx(hvy_idx).GetNeighbors() if nb.GetAtomicNum() == 1]
+        if not hs:
+            return [hvy_idx]
+        if len(hs) == 2 and face:
+            p_c = pos3(hvy_idx)
+            projs = [(float(np.dot(pos3(hi) - p_c, n_beta)), hi) for hi in hs]
+            projs.sort()
+            if face.lower() in ("alpha", "down"): return [projs[0][1]]
+            if face.lower() in ("beta", "up"): return [projs[-1][1]]
+        return hs
+
+    # Pre-pass: globally resolve 1-to-1 bijection for any CH2 (2 H atoms) carrying 2 distinct H labels (e.g. H-10a, H-10b)
+    ch2_labels: dict[str, list[str]] = {}
+    ch2_face_lock: dict[tuple[str, str], int] = {}
+    for item in spec["fig1b_noesy"]:
+        for a_key, h_key, f_key in (("atom1", "h1", "h1_face"), ("atom2", "h2", "h2_face")):
+            albl = item[a_key]
+            hlbl = item[h_key]
+            face = item.get(f_key)
+            all_hs = h_candidates(albl, None)
+            if len(all_hs) == 2:
+                lbls = ch2_labels.setdefault(albl, [])
+                if hlbl not in lbls:
+                    lbls.append(hlbl)
+                if face:
+                    fc = h_candidates(albl, face)
+                    if len(fc) == 1:
+                        ch2_face_lock[(albl, hlbl)] = fc[0]
+
+    ch2_resolved: dict[tuple[str, str], int] = dict(ch2_face_lock)
+    for albl, lbls in ch2_labels.items():
+        if len(lbls) != 2:
+            continue
+        hs = h_candidates(albl, None)
+        l0, l1 = lbls[0], lbls[1]
+        # If one of the two labels is face-locked, assign the remaining H to the sibling label
+        if (albl, l0) in ch2_resolved and (albl, l1) not in ch2_resolved:
+            other_h = hs[1] if ch2_resolved[(albl, l0)] == hs[0] else hs[0]
+            ch2_resolved[(albl, l1)] = other_h
+            continue
+        if (albl, l1) in ch2_resolved and (albl, l0) not in ch2_resolved:
+            other_h = hs[1] if ch2_resolved[(albl, l1)] == hs[0] else hs[0]
+            ch2_resolved[(albl, l0)] = other_h
+            continue
+        if (albl, l0) in ch2_resolved and (albl, l1) in ch2_resolved:
+            continue
+
+        # Neither label face-locked: evaluate both 1-to-1 bijections by total 3D distance across all entries touching l0/l1
+        def _bijection_cost(h_for_l0: int, h_for_l1: int) -> float:
+            total = 0.0
+            for it in spec["fig1b_noesy"]:
+                if it["atom1"] == albl and it["h1"] in (l0, l1):
+                    hi = h_for_l0 if it["h1"] == l0 else h_for_l1
+                    oc = [ch2_resolved[(it["atom2"], it["h2"])]] if (it["atom2"], it["h2"]) in ch2_resolved else h_candidates(it["atom2"], it.get("h2_face"))
+                    total += min(float(np.linalg.norm(pos3(hi) - pos3(j))) for j in oc)
+                if it["atom2"] == albl and it["h2"] in (l0, l1):
+                    hi = h_for_l0 if it["h2"] == l0 else h_for_l1
+                    oc = [ch2_resolved[(it["atom1"], it["h1"])]] if (it["atom1"], it["h1"]) in ch2_resolved else h_candidates(it["atom1"], it.get("h1_face"))
+                    total += min(float(np.linalg.norm(pos3(hi) - pos3(j))) for j in oc)
+            return total
+
+        cost_a = _bijection_cost(hs[0], hs[1])
+        cost_b = _bijection_cost(hs[1], hs[0])
+        if cost_a <= cost_b:
+            ch2_resolved[(albl, l0)] = hs[0]
+            ch2_resolved[(albl, l1)] = hs[1]
+        else:
+            ch2_resolved[(albl, l0)] = hs[1]
+            ch2_resolved[(albl, l1)] = hs[0]
+
+    resolved = []
+    keep_hs = set()
+    seen_pairs: set[frozenset[int]] = set()
+    for item in spec["fig1b_noesy"]:
+        k1 = (item["atom1"], item["h1"])
+        k2 = (item["atom2"], item["h2"])
+        c1 = [ch2_resolved[k1]] if k1 in ch2_resolved else h_candidates(item["atom1"], item.get("h1_face"))
+        c2 = [ch2_resolved[k2]] if k2 in ch2_resolved else h_candidates(item["atom2"], item.get("h2_face"))
+        # Pick shortest 3D pair (especially for methyl CH3 groups!)
+        best_pair = min(((np.linalg.norm(pos3(i) - pos3(j)), i, j) for i in c1 for j in c2), key=lambda x: x[0])
+        d_calc, i1, i2 = best_pair
+        pair_key = frozenset((i1, i2))
+        if pair_key in seen_pairs:
+            print(f"[render-3d] Note: skipped duplicate 3D NOESY arrow on identical atom pair {item['h1']}<->{item['h2']} ({atom_names[i1]}<->{atom_names[i2]})")
+            continue
+        seen_pairs.add(pair_key)
+        # Keep all 3 H's of a participating methyl so CH3 looks chemically natural!
+        for hi in (c1 if len(c1) == 3 else [i1]): keep_hs.add(atom_names[hi])
+        for hi in (c2 if len(c2) == 3 else [i2]): keep_hs.add(atom_names[hi])
+        resolved.append({
+            "h1": item["h1"], "h2": item["h2"],
+            "name1": atom_names[i1], "name2": atom_names[i2],
+            "idx1": i1, "idx2": i2,
+            "dist_angstrom": item.get("dist_angstrom") or round(float(d_calc), 2),
+            "category": item["category"],
+        })
+    return resolved, sorted(keep_hs)
+
+
+def _pymol_cache_file() -> Path:
+    import tempfile
+    d = Path(tempfile.gettempdir()) / "antigravity_nmr_cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "pymol_availability.json"
+
+
+def _get_cached_pymol_status() -> bool | None:
+    import platform, time
+    p = _pymol_cache_file()
+    if not p.is_file():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        key = f"{platform.system()}_{platform.machine()}"
+        rec = d.get(key)
+        if rec and (time.time() - float(rec.get("ts", 0))) < 7 * 86400:
+            return bool(rec.get("ok"))
+    except Exception:
+        pass
+    return None
+
+
+def _set_cached_pymol_status(ok: bool, note: str = "") -> None:
+    import platform, time
+    p = _pymol_cache_file()
+    d = {}
+    try:
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        d = {}
+    key = f"{platform.system()}_{platform.machine()}"
+    d[key] = {"ok": bool(ok), "ts": time.time(), "note": note[:200]}
+    try:
+        p.write_text(json.dumps(d, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def cmd_render_3d(spec: dict, out_dir: Path, style_name: str, preset: dict, overrides: dict, no_pymol: bool = False, fast_3d: bool = False) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cid = spec["compound_id"]; sid = safe_id(cid)
+    mol_h, atom_names, jnp_to_3d_heavy, prov = build_3d_mol(spec, fast_3d=fast_3d)
+    conf = mol_h.GetConformer()
+    coords = {atom_names[i]: np.array([conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z]) for i in range(mol_h.GetNumAtoms())}
+
+    # Principal plane PCA for oblique 25-35 deg view
+    heavy_xyz = np.array([coords[atom_names[i]] for i, a in enumerate(mol_h.GetAtoms()) if a.GetAtomicNum() != 1])
+    ctr = heavy_xyz.mean(axis=0)
+    _, _, Vt = np.linalg.svd(heavy_xyz - ctr)
+    ex, ey_p, n_beta = Vt[0], Vt[1], Vt[2]
+    # Orient n_beta so beta NOESY H's point toward +n_beta
+    beta_vecs = []
+    for n_item in spec["fig1b_noesy"]:
+        if n_item["category"] == "beta":
+            for ak in (n_item["atom1"], n_item["atom2"]):
+                if ak in jnp_to_3d_heavy:
+                    hi = jnp_to_3d_heavy[ak]
+                    for nb in mol_h.GetAtomWithIdx(hi).GetNeighbors():
+                        if nb.GetAtomicNum() == 1:
+                            beta_vecs.append(coords[atom_names[nb.GetIdx()]] - coords[atom_names[hi]])
+    if beta_vecs and float(np.dot(np.sum(beta_vecs, axis=0), n_beta)) < 0:
+        n_beta = -n_beta
+    ey_p = np.cross(n_beta, ex); ey_p /= (np.linalg.norm(ey_p) + 1e-9)
+    R0 = np.vstack([ex, n_beta, -ey_p])
+    if np.linalg.det(R0) < 0: R0[2] = -R0[2]
+
+    resolved_noesy, keep_hs = resolve_noesy_3d_atoms(spec, mol_h, atom_names, jnp_to_3d_heavy, n_beta)
+    # Channel 2 Studio overrides: honor user-edited keep_hs & custom_noesy from 3D_NOESY_Studio.html!
+    name_to_idx = {nm: i for i, nm in enumerate(atom_names)}
+    if overrides.get("custom_noesy"):
+        new_resolved = []
+        for cn in overrides["custom_noesy"]:
+            n1, n2 = cn["name1"], cn["name2"]
+            if n1 in name_to_idx and n2 in name_to_idx:
+                i1, i2 = name_to_idx[n1], name_to_idx[n2]
+                d_calc = float(np.linalg.norm(coords[n1] - coords[n2]))
+                new_resolved.append({
+                    "h1": cn.get("h1", n1), "h2": cn.get("h2", n2),
+                    "name1": n1, "name2": n2, "idx1": i1, "idx2": i2,
+                    "dist_angstrom": round(d_calc, 2),
+                    "category": cn.get("category", "beta"),
+                    "bulge_studio": cn.get("bulge_studio"),
+                })
+        if new_resolved:
+            resolved_noesy = new_resolved
+    if overrides.get("keep_hs") is not None:
+        valid_kh = [nm for nm in overrides["keep_hs"] if nm in name_to_idx]
+        if valid_kh:
+            keep_hs = sorted(set(valid_kh))
+    key_single = sorted({r["name1"] for r in resolved_noesy} | {r["name2"] for r in resolved_noesy})
+
+    # Choose camera matrix: explicit pymol_R_T from 3D_NOESY_Studio.html > tilt/azim/roll override > auto zero-eclipse search!
+    def rx(d): t=math.radians(d); return np.array([[1,0,0],[0,math.cos(t),-math.sin(t)],[0,math.sin(t),math.cos(t)]])
+    def ry(d): t=math.radians(d); return np.array([[math.cos(t),0,math.sin(t)],[0,1,0],[-math.sin(t),0,math.cos(t)]])
+    def rz(d): t=math.radians(d); return np.array([[math.cos(t),-math.sin(t),0],[math.sin(t),math.cos(t),0],[0,0,1]])
+
+    if "pymol_R_T" in overrides:
+        R_cam = np.array(overrides["pymol_R_T"], float).reshape(3, 3).T
+    elif all(k in overrides for k in ("tilt", "azim", "roll")):
+        R_cam = rz(overrides["roll"]) @ rx(overrides["tilt"]) @ ry(overrides["azim"]) @ R0
+    else:
+        # Deterministic Kabsch 2D-to-3D orientation alignment so Panel (B) matches Panel (A) without LLM guessing!
+        heavy_nms = [atom_names[i] for i, a in enumerate(mol_h.GetAtoms()) if a.GetAtomicNum() != 1]
+        R_align = None
+        P2_target = None
+        shared_nms = []
+        try:
+            pts_2d, _, elems_2d, _ = get_2d_geometry(spec, bond_len=14.4, quiet=True)
+            p2_list, p3_list = [], []
+            for lbl, h_idx in jnp_to_3d_heavy.items():
+                if lbl in pts_2d and elems_2d.get(lbl, 6) != 1:
+                    nm_h = atom_names[h_idx]
+                    p2_list.append([pts_2d[lbl][0], -pts_2d[lbl][1], 0.0])  # Flip CDXML Y-down to 3D Y-up
+                    p3_list.append(coords[nm_h] - ctr)
+                    shared_nms.append(nm_h)
+            if len(p2_list) >= 4:
+                P2 = np.array(p2_list, float)
+                P2 -= P2.mean(axis=0)
+                P2_scale = float(np.linalg.norm(P2)) + 1e-9
+                P2 /= P2_scale
+                P3 = np.array(p3_list, float)
+                P3 -= P3.mean(axis=0)
+                P3 /= (float(np.linalg.norm(P3)) + 1e-9)
+                P2_target = P2[:, :2]
+                # Kabsch SVD for proper 3D rotation aligning 3D XY projection onto Panel (A) 2D XY
+                H_cov = P3.T @ P2
+                U_k, _, Vt_k = np.linalg.svd(H_cov)
+                # Test both front/back proper rotations (det = +1) since P2 has z=0 (rank 2)
+                R_cands = []
+                for sgn_z in (1.0, -1.0):
+                    D_k = np.diag([1.0, 1.0, sgn_z])
+                    Rc = Vt_k.T @ D_k @ U_k.T
+                    if np.linalg.det(Rc) < 0:
+                        D_k[2, 2] *= -1.0
+                        Rc = Vt_k.T @ D_k @ U_k.T
+                    # Prefer orientation where beta-face NOESY hydrogens face viewer (+z) or upward (+y)
+                    b_score = 0.0
+                    if beta_vecs:
+                        bv_rot = Rc @ np.sum(beta_vecs, axis=0)
+                        b_score = float(bv_rot[2]) * 1.2 + float(bv_rot[1]) * 0.4
+                    xy_err = float(np.sum((P3 @ Rc.T)[:, :2] * P2_target))
+                    R_cands.append((xy_err * 3.0 + b_score * 0.3, Rc))
+                R_cands.sort(key=lambda x: -x[0])
+                R_align = R_cands[0][1]
+        except Exception:
+            R_align = None
+
+        if R_align is not None:
+            # Oblique 26-34 deg stereo-reveal tilt around the Panel-(A)-aligned frame (never flat face-on!)
+            best_sc, R_cam, best_ty = -1e9, rx(28.0) @ ry(-12.0) @ R_align, (28, -12)
+            for tilt in (-34, -26, 26, 34):
+                for yaw in (-24, -16, -8, 0, 8, 16, 24):
+                    R = rx(tilt) @ ry(yaw) @ R_align
+                    P3_all = {k: R @ (coords[k] - ctr) for k in set(key_single + heavy_nms)}
+                    min_hh = min(
+                        (np.linalg.norm(P3_all[key_single[i]][:2] - P3_all[key_single[j]][:2])
+                         for i in range(len(key_single)) for j in range(i + 1, len(key_single))),
+                        default=2.0,
+                    )
+                    occ = sum(
+                        1 for h in key_single for a in heavy_nms
+                        if P3_all[a][2] > P3_all[h][2] + 0.45 and np.linalg.norm(P3_all[a][:2] - P3_all[h][:2]) < 0.65
+                    )
+                    # Measure 2D orientation fidelity against Panel (A)
+                    proj_s = np.array([P3_all[nm][:2] for nm in shared_nms], float)
+                    proj_s -= proj_s.mean(axis=0)
+                    proj_s /= (float(np.linalg.norm(proj_s)) + 1e-9)
+                    align_corr = float(np.sum(proj_s * P2_target))
+                    # Reward beta-face hydrogens pointing upward (+y) and forward (+z) for intuitive chair/cage reading
+                    beta_bonus = 0.0
+                    if beta_vecs:
+                        bv_r = R @ np.sum(beta_vecs, axis=0)
+                        bn = float(np.linalg.norm(bv_r)) + 1e-9
+                        beta_bonus = (float(bv_r[1]) / bn) * 0.6 + (float(bv_r[2]) / bn) * 0.4
+                    h_xy = np.array([P3_all[nm][:2] for nm in heavy_nms], float)
+                    area_bonus = float(np.std(h_xy[:, 0]) * np.std(h_xy[:, 1])) * 0.10
+                    sc = min_hh * 1.8 - occ * 0.55 + align_corr * 2.2 + beta_bonus + area_bonus
+                    if sc > best_sc:
+                        best_sc, R_cam, best_ty = sc, R, (tilt, yaw)
+            print(f"[render-3d] Kabsch 2D-aligned camera selected (tilt={best_ty[0]}deg, yaw={best_ty[1]}deg)")
+        else:
+            best_sc, R_cam = -1e9, rx(30.0) @ ry(-35.0) @ R0
+            for tilt in (26, 30, 34):
+                for azim in range(-60, 65, 10):
+                    R = rx(tilt) @ ry(azim) @ R0
+                    P3 = {k: R @ (coords[k] - ctr) for k in set(key_single + heavy_nms)}
+                    min_hh = min((np.linalg.norm(P3[key_single[i]][:2] - P3[key_single[j]][:2]) for i in range(len(key_single)) for j in range(i + 1, len(key_single))), default=2.0)
+                    occ = sum(1 for h in key_single for a in heavy_nms if P3[a][2] > P3[h][2] + 0.45 and np.linalg.norm(P3[a][:2] - P3[h][:2]) < 0.65)
+                    sc = min_hh * 2.0 - occ * 0.45
+                    if sc > best_sc: best_sc, R_cam = sc, R
+
+    bd = bdir(out_dir)
+    mol2_path = bd / f"{sid}_3d.mol2"
+    write_mol2(mol_h, atom_names, mol2_path, cid)
+    png_out = bd / f"Fig1B_{sid}_PyMOL.png"
+    pse_out = bd / f"Fig1B_{sid}_PyMOL.pse"
+    coords_out = bd / f"{sid}_pymol_coords.json"
+    job_path = bd / f"{sid}_pymol_job.json"
+
+    pb = preset["panel_b"]
+    rw, rh, rdpi = (1400, 1225, 300) if fast_3d else (2400, 2100, 600)
+    job = {
+        "mol2_path": str(mol2_path), "keep_hs": keep_hs, "pymol_colors": pb["pymol_colors"],
+        "stick_radius": pb["stick_radius"], "sphere_scale": pb["sphere_scale"],
+        "R_cam": R_cam.tolist(), "zoom": float(overrides.get("zoom", 1.0)),
+        "width": rw, "height": rh, "dpi": rdpi,
+        "png_out": str(png_out), "pse_out": str(pse_out), "coords_out": str(coords_out),
+    }
+    job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+
+    used_pymol = False
+    cached_pymol = _get_cached_pymol_status()
+    if not no_pymol and cached_pymol is not False:
+        # Layer 0: Discover an already-provisioned PyMOL Python executable directly!
+        # Bypasses uv version mismatches (e.g. DSH Next bundled uv 0.12 vs system uv 0.13) & sandbox locks in ~2 s.
+        direct_pythons: list[tuple[str, str]] = []
+        if os.environ.get("PYMOL_PYTHON") and os.path.isfile(os.environ["PYMOL_PYTHON"]):
+            direct_pythons.append(("env-PYMOL_PYTHON", os.environ["PYMOL_PYTHON"]))
+        uv_cache_roots = []
+        for cr in (
+            os.environ.get("UV_CACHE_DIR"),
+            str(Path(os.environ.get("LOCALAPPDATA", "")) / "uv" / "cache") if os.environ.get("LOCALAPPDATA") else None,
+            str(Path.home() / "AppData" / "Local" / "uv" / "cache"),
+            str(Path.home() / ".cache" / "uv"),
+            str(Path.home() / "Library" / "Caches" / "uv"),
+        ):
+            if cr and os.path.isdir(cr) and cr not in uv_cache_roots:
+                uv_cache_roots.append(cr)
+        found_venvs: list[tuple[float, str]] = []
+        for cr in uv_cache_roots:
+            ev2 = Path(cr) / "environments-v2"
+            if not ev2.is_dir():
+                continue
+            for sub in ev2.glob("pymol-render-worker*"):
+                cand_py = (sub / "Scripts" / "python.exe") if os.name == "nt" else (sub / "bin" / "python")
+                if cand_py.is_file():
+                    try:
+                        found_venvs.append((cand_py.stat().st_mtime, str(cand_py)))
+                    except Exception:
+                        found_venvs.append((0.0, str(cand_py)))
+        for _, py_exe in sorted(found_venvs, reverse=True)[:2]:
+            direct_pythons.append(("direct-cached-venv", py_exe))
+
+        # Resolve uv candidates (prefer newer system uv on PATH before host-bundled older uv!)
+        uv_cands: list[str] = []
+        for cand_uv in (
+            shutil.which("uv"),
+            str(Path.home() / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv")),
+            os.environ.get("UV"),
+            str(Path.home() / "AppData" / "Local" / "Programs" / "DSH NEXT" / "resources" / "app.asar.unpacked" / "node_modules" / "@dataiku" / "uv-win32-x64" / "bin" / "uv.exe"),
+        ):
+            if cand_uv and os.path.isfile(cand_uv):
+                norm_u = os.path.normcase(os.path.abspath(cand_uv))
+                if all(os.path.normcase(os.path.abspath(x)) != norm_u for x in uv_cands):
+                    uv_cands.append(cand_uv)
+
+        attempts: list[tuple[str, list[str], dict[str, str], Path | None]] = []
+        base_env = os.environ.copy()
+        for lbl_d, py_exe in direct_pythons:
+            attempts.append((lbl_d, [py_exe, str(PYMOL_WORKER), "--job", str(job_path)], base_env, None))
+        if uv_cands:
+            uv_primary = uv_cands[0]
+            # 1) Offline cached-env fast path
+            attempts.append(("uv-offline", [uv_primary, "run", "--offline", str(PYMOL_WORKER), "--job", str(job_path)], base_env, None))
+            # 2) Standard uv run (warms cache on brand-new machines)
+            attempts.append(("uv-online", [uv_primary, "run", str(PYMOL_WORKER), "--job", str(job_path)], base_env, None))
+            # 3) Sandbox-writable self-cleaning cache inside _build/ (for hosts blocking AppData\Local\uv\cache)
+            tmp_uv_cache = bd / "_tmp_uv_cache"
+            env_sb = base_env.copy()
+            env_sb["UV_CACHE_DIR"] = str(tmp_uv_cache)
+            env_sb["UV_LINK_MODE"] = "copy"
+            attempts.append(("uv-sandbox-cache", [uv_primary, "run", str(PYMOL_WORKER), "--job", str(job_path)], env_sb, tmp_uv_cache))
+        else:
+            attempts.append(("python-direct", [sys.executable, str(PYMOL_WORKER), "--job", str(job_path)], base_env, None))
+
+        last_err = ""
+        for mode_lbl, worker_cmd, run_env, cleanup_dir in attempts:
+            try:
+                if cleanup_dir is not None:
+                    cleanup_dir.mkdir(parents=True, exist_ok=True)
+                res = subprocess.run(worker_cmd, capture_output=True, text=True, timeout=150, env=run_env)
+                if res.returncode == 0 and png_out.is_file():
+                    used_pymol = True
+                    _set_cached_pymol_status(True, f"ok:{mode_lbl}")
+                    print(f"[render-3d] PyMOL {rdpi}-dpi OK ({mode_lbl}) -> {png_out} (+ .pse)")
+                    break
+                last_err = (res.stderr or res.stdout).strip()[:240]
+                low_err = last_err.lower()
+                # Only cache negative platform status for genuine OS/CPU wheel incompatibility (never transient offline/sandbox errors!)
+                if any(k in low_err for k in ("has no wheels with a matching", "no matching distribution")) and mode_lbl not in ("uv-offline", "direct-cached-venv"):
+                    _set_cached_pymol_status(False, last_err)
+                    break
+            except Exception as e:
+                last_err = str(e)[:240]
+            finally:
+                if cleanup_dir is not None and cleanup_dir.exists():
+                    shutil.rmtree(cleanup_dir, ignore_errors=True)
+        if not used_pymol:
+            print(f"[render-3d] WARNING: PyMOL worker fallback triggered ({last_err}); switching to pure-Python 3D renderer")
+    elif not no_pymol and cached_pymol is False:
+        print("[render-3d] PyMOL wheel cached unavailable on this platform; using instant pure-Python 3D renderer")
+
+    if not used_pymol:
+        fallback_python_3d_render(mol_h, atom_names, keep_hs, R_cam, pb["pymol_colors"], png_out, coords_out, width=rw, height=rh)
+        print(f"[render-3d] Pure-Python 3D fallback ({rw}x{rh}) OK -> {png_out}")
+
+    # Persist resolved NOESY + provenance + mol2 metadata + renderer type for build-combined & build-word
+    meta_3d = json.loads(coords_out.read_text(encoding="utf-8"))
+    meta_3d["renderer"] = "pymol" if used_pymol else "fallback_python_3d"
+    meta_3d["conformer_source"] = prov
+    meta_3d["resolved_noesy"] = resolved_noesy
+    meta_3d["keep_hs"] = keep_hs
+    meta_3d["mol2_path"] = str(mol2_path)
+    meta_3d["jnp_heavy_names"] = {k: atom_names[v] for k, v in jnp_to_3d_heavy.items()}
+    coords_out.write_text(json.dumps(meta_3d, ensure_ascii=False, indent=2), encoding="utf-8")
+    return meta_3d
+
+
+# ==============================================================================
+# SUBCOMMAND 5: BUILD-COMBINED (PDF + LAYERED SVG + PNG + EDITABLE PPTX + 3D HTML)
+# ==============================================================================
+def cmd_build_combined(spec: dict, out_dir: Path, style_name: str, preset: dict, overrides: dict):
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    from lxml import etree
+
+    cid = spec["compound_id"]; sid = safe_id(cid)
+    bd = bdir(out_dir)
+    pa = preset["panel_a"]; pb = preset["panel_b"]
+    nst = pb["noesy_styles"]
+    cdxml_a = out_dir / f"{sid}_Fig1A_COSY_HMBC.cdxml"
+    pymol_png = bd / f"Fig1B_{sid}_PyMOL.png"
+    coords_json = bd / f"{sid}_pymol_coords.json"
+    if not cdxml_a.is_file(): cmd_build_fig1a(spec, out_dir, style_name, preset, overrides)
+    if not coords_json.is_file(): cmd_render_3d(spec, out_dir, style_name, preset, overrides)
+
+    meta = json.loads(coords_json.read_text(encoding="utf-8"))
+    atoms = meta["atoms"]; resolved_noesy = meta["resolved_noesy"]
+    im_raw = np.array(Image.open(pymol_png))
+    ya, xa = np.where(im_raw[:, :, 3] > 10)
+    x0 = max(0, int(xa.min()) - 185); x1 = min(im_raw.shape[1], int(xa.max()) + 245)
+    y0 = max(0, int(ya.min()) - 140); y1 = min(im_raw.shape[0], int(ya.max()) + 175)
+    im_crop = im_raw[y0:y1, x0:x1]; CW, CH = x1 - x0, y1 - y0
+    crop_png = bd / f"_tmp_{sid}_PyMOL_cropped.png"
+    Image.fromarray(im_crop).save(crop_png, dpi=(600, 600))
+
+    def pt_px(nm):
+        a = atoms[nm]
+        return np.array([a["px"] - x0, a["py"] - y0], float), float(a["r_px"])
+
+    # Compute NOESY Beziers with automatic multi-objective deconflictor (avoids arrow overlaps & heavy spheres!)
+    ov_nb = overrides.get("fig1b_noesy_bulges", {})
+    mol_ctr_px = np.mean([pt_px(k)[0] for k in atoms], axis=0)
+    heavy_spheres_px = [(k, pt_px(k)[0], pt_px(k)[1]) for k in atoms if not k.upper().startswith("H")]
+
+    def _build_noesy_geom(n_item, bulge_val):
+        p0, r0 = pt_px(n_item["name1"]); p3, r3 = pt_px(n_item["name2"])
+        dv = p3 - p0; L = float(np.linalg.norm(dv))
+        u = dv / (L + 1e-9); norm = np.array([u[1], -u[0]]); mid = 0.5 * (p0 + p3)
+        Q = mid + (1.35 * bulge_val) * norm
+        t0 = Q - p0; t0 /= (np.linalg.norm(t0) + 1e-9); t3 = Q - p3; t3 /= (np.linalg.norm(t3) + 1e-9)
+        s0 = p0 + t0 * (r0 + 13.0); s3 = p3 + t3 * (r3 + 13.0)
+        c1 = s0 + 0.58 * (Q - s0); c2 = s3 + 0.58 * (Q - s3)
+        ts = np.linspace(0.0, 1.0, 15)
+        pts_arr = np.array([((1 - t) ** 3) * s0 + 3 * ((1 - t) ** 2) * t * c1 + 3 * (1 - t) * (t ** 2) * c2 + (t ** 3) * s3 for t in ts])
+        return {**n_item, "s0": s0, "c1": c1, "c2": c2, "s3": s3, "bulge": round(float(bulge_val), 1), "_arr": pts_arr, "_L": L, "_norm": norm}
+
+    noesy_geoms = []
+    pinned_idx = set()
+    pref_sgn = []
+    for n in resolved_noesy:
+        p0, _ = pt_px(n["name1"]); p3, _ = pt_px(n["name2"])
+        dv = p3 - p0; L = float(np.linalg.norm(dv))
+        if L < 1e-3:
+            continue
+        u = dv / L; norm = np.array([u[1], -u[0]]); mid = 0.5 * (p0 + p3)
+        k_ov = f"{n['h1']}<->{n['h2']}"
+        if n["category"] == "beta":
+            ps = -1.0 if norm[1] > 0 else 1.0
+        elif n["category"] == "alpha":
+            ps = 1.0 if norm[1] > 0 else -1.0
+        else:
+            ps = 1.0 if np.dot(mid - mol_ctr_px, norm) >= 0 else -1.0
+        pref_sgn.append(ps)
+        if n.get("bulge_studio") is not None:
+            b0 = float(n["bulge_studio"]) * (min(CW, CH) / 600.0)
+            pinned_idx.add(len(noesy_geoms))
+        elif k_ov in ov_nb:
+            b0 = float(ov_nb[k_ov])
+            pinned_idx.add(len(noesy_geoms))
+        else:
+            b0 = ps * min(120.0, max(62.0, 0.34 * L))
+        noesy_geoms.append(_build_noesy_geom(n, b0))
+
+    def _noesy_single_cost(g, p_sgn):
+        arr = g["_arr"]; inner = arr[2:-2]
+        cost = 0.0
+        # Stay cleanly inside cropped canvas
+        for q in arr:
+            if q[0] < 32 or q[0] > CW - 32 or q[1] < 32 or q[1] > CH - 32:
+                cost += 28.0
+        # Avoid cutting through heavy-atom spheres (makes 3D skeleton cleaner!)
+        for _, sp_xy, sp_r in heavy_spheres_px:
+            dmin = float(np.min(np.linalg.norm(inner - sp_xy, axis=1)))
+            rad_lim = sp_r * 1.15
+            if dmin < rad_lim:
+                cost += ((rad_lim - dmin) / max(rad_lim, 1.0)) * 7.5
+        # Mild preference for canonical face arch direction
+        if (g["bulge"] * p_sgn) < 0:
+            cost += 5.5
+        return cost
+
+    def _noesy_pair_cost(g1, g2):
+        a1, a2 = g1["_arr"][2:-2], g2["_arr"][2:-2]
+        D = np.linalg.norm(a1[:, None, :] - a2[None, :, :], axis=2)
+        dmin = float(D.min())
+        pen = 0.0
+        if dmin < 34.0:
+            cf = float(np.mean(D.min(axis=1) < 30.0))
+            pen += cf * 24.0 + (34.0 - dmin) * 0.45
+        # Direct crossing penalty
+        p1, p2 = g1["_arr"], g2["_arr"]
+        crossed = False
+        for m1 in range(1, len(p1) - 2, 2):
+            for m2 in range(1, len(p2) - 2, 2):
+                if _segments_intersect(p1[m1], p1[m1 + 2], p2[m2], p2[m2 + 2]):
+                    pen += 12.0
+                    crossed = True
+                    break
+            if crossed:
+                break
+        return pen
+
+    for _ in range(3):
+        changed = False
+        for idx_i, g in enumerate(noesy_geoms):
+            if idx_i in pinned_idx:
+                continue
+            L = g["_L"]; ps = pref_sgn[idx_i]
+            cur_b = g["bulge"]
+            best_g = g
+            best_c = _noesy_single_cost(g, ps) + sum(_noesy_pair_cost(g, noesy_geoms[j]) for j in range(len(noesy_geoms)) if j != idx_i)
+            mags = [max(45.0, f * L) for f in (0.20, 0.28, 0.36, 0.45, 0.56)]
+            cand_bs = [ps * min(175.0, m) for m in mags] + [-ps * min(145.0, m) for m in mags[:3]]
+            for cb in cand_bs:
+                tr = _build_noesy_geom(g, cb)
+                cv = _noesy_single_cost(tr, ps) + sum(_noesy_pair_cost(tr, noesy_geoms[j]) for j in range(len(noesy_geoms)) if j != idx_i)
+                if cv < best_c - 0.3:
+                    best_c, best_g = cv, tr
+            if best_g["bulge"] != cur_b:
+                noesy_geoms[idx_i] = best_g
+                changed = True
+        if not changed:
+            break
+
+    arrow_pts_all = []
+    for g in noesy_geoms:
+        arrow_pts_all.extend(g.pop("_arr"))
+        g.pop("_L", None); g.pop("_norm", None)
+
+    # Pixel-level alpha-mask skeleton avoidance + C-H bond-aligned snug label placement (overridable via fig1b_label_offsets!)
+    ov_hl = overrides.get("fig1b_label_offsets", {})
+    h_entries = {}
+    for n in resolved_noesy:
+        h_entries[n["h1"]] = n["name1"]; h_entries[n["h2"]] = n["name2"]
+    # Parse each H's covalently bonded parent heavy atom from mol2 so labels naturally extend along C-H / O-H vectors
+    h_parent_map = {}
+    try:
+        m2_lines = Path(meta["mol2_path"]).read_text(encoding="utf-8").splitlines()
+        m2_idx2name, m2_mode = {}, None
+        for ln in m2_lines:
+            s_ln = ln.strip()
+            if s_ln == "@<TRIPOS>ATOM": m2_mode = "A"; continue
+            if s_ln == "@<TRIPOS>BOND": m2_mode = "B"; continue
+            if s_ln.startswith("@<TRIPOS>"): m2_mode = None; continue
+            if m2_mode == "A" and s_ln:
+                ps_m = s_ln.split()
+                if len(ps_m) >= 6: m2_idx2name[int(ps_m[0])] = (ps_m[1], ps_m[5])
+            elif m2_mode == "B" and s_ln:
+                ps_m = s_ln.split()
+                if len(ps_m) >= 3:
+                    a1_i = m2_idx2name.get(int(ps_m[1])); a2_i = m2_idx2name.get(int(ps_m[2]))
+                    if a1_i and a2_i:
+                        if a1_i[1] == "H" and a2_i[1] != "H": h_parent_map[a1_i[0]] = a2_i[0]
+                        elif a2_i[1] == "H" and a1_i[1] != "H": h_parent_map[a2_i[0]] = a1_i[0]
+    except Exception:
+        h_parent_map = {}
+
+    alpha_occ = (im_crop[:, :, 3] > 25).astype(np.float32)
+    px_per_pt_est = CH / (2.95 * 72.0)
+    lbl_pt = float(pb["label_font_pt"])
+    lbl_h_px = max(12.0, lbl_pt * 1.05 * px_per_pt_est)
+    all_h_map = {hl: pt_px(nm)[0] for hl, nm in h_entries.items()}
+    arr_np = np.array(arrow_pts_all) if arrow_pts_all else np.zeros((0, 2))
+    placed_boxes = []  # (cx, cy, half_w, half_h)
+    h_labels_placed = []
+
+    # Place outer/peripheral hydrogens first so crowded interior labels find remaining clean pockets
+    ordered_h = sorted(
+        h_entries.items(),
+        key=lambda kv: -float(np.linalg.norm(pt_px(kv[1])[0] - mol_ctr_px)),
+    )
+    for h_lbl, nm in ordered_h:
+        p, r = pt_px(nm)
+        disp = h_lbl.replace("'", "′")
+        bw = max(22.0, len(disp) * lbl_pt * 0.62 * px_per_pt_est * 0.50)
+        bh = lbl_h_px * 0.52
+        if h_lbl in ov_hl:
+            dx, dy = ov_hl[h_lbl]
+            pos = p + np.array([dx, dy], float)
+        else:
+            out_v = p - mol_ctr_px
+            out_n = float(np.linalg.norm(out_v))
+            out_vec = (out_v / out_n) if out_n > 1e-3 else np.array([0.0, -1.0])
+            # Natural C-H / O-H extension vector pointing away from bonded heavy atom
+            p_nm = h_parent_map.get(nm)
+            if p_nm and p_nm in atoms:
+                bv = p - pt_px(p_nm)[0]
+                bn = float(np.linalg.norm(bv))
+                bond_vec = (bv / bn) if bn > 10.0 else out_vec
+            else:
+                bond_vec = out_vec
+            other_h_pts = [q for ok, q in all_h_map.items() if ok != h_lbl]
+            # Tight edge-clearance gap grid outside this hydrogen's rendered white sphere
+            gap_grid = (8.0, 16.0, 26.0, 38.0)
+            best_sc, pos = -1e9, p + bond_vec * (r + 12.0 + max(bw, bh) * 0.7)
+            for gap in gap_grid:
+                for ang in range(0, 360, 12):
+                    th = math.radians(ang)
+                    u_dir = np.array([math.cos(th), math.sin(th)])
+                    # True anisotropic center offset so text box edge clears the white sphere by `gap`
+                    eff_r = r + gap + abs(u_dir[0]) * (bw * 0.84) + abs(u_dir[1]) * (bh * 0.84)
+                    cand = p + eff_r * u_dir
+                    cx, cy = float(cand[0]), float(cand[1])
+                    if not (bw + 14 <= cx <= CW - bw - 14 and bh + 12 <= cy <= CH - bh - 12):
+                        continue
+                    # 1. Exact pixel-level 3D skeleton overlap fraction from PyMOL alpha mask!
+                    x1_b = max(0, int(cx - bw)); x2_b = min(CW, int(cx + bw) + 1)
+                    y1_b = max(0, int(cy - bh)); y2_b = min(CH, int(cy + bh) + 1)
+                    occ_frac = float(np.mean(alpha_occ[y1_b:y2_b, x1_b:x2_b])) if (x2_b > x1_b and y2_b > y1_b) else 1.0
+                    # 2. Exact rectangular box-to-NOESY-curve clearance
+                    if len(arr_np):
+                        dx_a = np.maximum(0.0, np.abs(arr_np[:, 0] - cx) - bw)
+                        dy_a = np.maximum(0.0, np.abs(arr_np[:, 1] - cy) - bh)
+                        dar = float(np.min(np.hypot(dx_a, dy_a)))
+                        arr_pen = max(0.0, 16.0 - dar) * 2.1
+                    else:
+                        arr_pen = 0.0
+                    # 3. Rectangular box-vs-box separation from already placed H- labels
+                    lbl_pen = 0.0
+                    for px_b, py_b, pbw, pbh in placed_boxes:
+                        ov_x = (bw + pbw + 14.0) - abs(cx - px_b)
+                        ov_y = (bh + pbh + 10.0) - abs(cy - py_b)
+                        if ov_x > 0 and ov_y > 0:
+                            lbl_pen += 75.0 + min(ov_x, ov_y) * 1.5
+                    # 4. Hard hydrogen ownership guard: must stay unambiguously closer to own H than other NOESY Hs
+                    d_other_h = min((float(np.linalg.norm(cand - q)) for q in other_h_pts), default=999.0)
+                    own_pen = 0.0 if eff_r < 0.84 * d_other_h else (eff_r - 0.84 * d_other_h) * 1.0 + 18.0
+                    # 5. Reward C-H bond extension + gentle outward fan + tight proximity to own H sphere
+                    bond_bonus = 9.5 * float(np.dot(u_dir, bond_vec)) + 4.5 * float(np.dot(u_dir, out_vec))
+                    dist_pen = 0.55 * (gap - gap_grid[0])
+                    sc = -72.0 * occ_frac - arr_pen - lbl_pen - own_pen - dist_pen + bond_bonus
+                    if sc > best_sc:
+                        best_sc, pos = sc, cand
+        placed_boxes.append((float(pos[0]), float(pos[1]), bw, bh))
+        tex = f"H$_3${disp[2:]}" if disp.startswith("H3-") else disp
+        h_labels_placed.append((tex, disp, nm, float(pos[0] - p[0]), float(pos[1] - p[1])))
+
+    # Save layout_overrides_snapshot.json so users/AI can tweak ANY bulge/label/angle cleanly!
+    ov_snap = {
+        "style": style_name,
+        "pymol_R_T": np.array(meta["R_cam"]).T.flatten().round(5).tolist(),
+        "zoom": float(overrides.get("zoom", 1.0)),
+        "fig1b_noesy_bulges": {f"{g['h1']}<->{g['h2']}": g["bulge"] for g in noesy_geoms},
+        "fig1b_label_offsets": {disp: [round(dx, 1), round(dy, 1)] for _, disp, _, dx, dy in h_labels_placed},
+    }
+    (bd / f"{sid}_layout_overrides.json").write_text(json.dumps(ov_snap, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 1. Combined PDF / Layered SVG / 600-dpi PNG
+    A_X0, A_X1, A_Y0, A_Y1, has_wh_a = _cdxml_content_bounds(cdxml_a, pad=16.0)
+    in_h = 2.95
+    in_wA = in_h * ((A_X1 - A_X0) / (A_Y1 - A_Y0))
+    in_wB = in_h * (CW / CH)
+    GAP_IN = 0.22; ML, MR, MT, MB = 0.16, 0.16, 0.28, 0.56
+    FIG_W = max(7.2, ML + in_wA + GAP_IN + in_wB + MR)
+    FIG_H = MT + in_h + MB
+    px_per_pt = CH / (in_h * 72.0)
+
+    fig = plt.figure(figsize=(FIG_W, FIG_H), dpi=600, facecolor="white")
+    xA_off = 0.5 * (FIG_W - (in_wA + GAP_IN + in_wB))
+    axA = fig.add_axes([xA_off / FIG_W, MB / FIG_H, in_wA / FIG_W, in_h / FIG_H])
+    axA.set_gid("Panel_A_Vector")
+    render_cdxml_on_ax(axA, cdxml_a, skip_legend=True, skip_title=True, title_text=cid, auto_crop=not has_wh_a)
+    axA.set_xlim(A_X0, A_X1); axA.set_ylim(A_Y1, A_Y0)
+
+    axB = fig.add_axes([(xA_off + in_wA + GAP_IN) / FIG_W, MB / FIG_H, in_wB / FIG_W, in_h / FIG_H])
+    axB.set_gid("Panel_B_3D_NOESY")
+    im_o = axB.imshow(im_crop, interpolation="lanczos", zorder=1); im_o.set_gid("PyMOL_3D_Base")
+
+    lw_n = float(pb["arrow_lw_pt"])
+    for g in noesy_geoms:
+        st = nst[g["category"]]; col = st["color"]
+        ls = "-" if st["mpl_ls"] == "-" else (0, tuple(st["mpl_ls"]))
+        s0, c1, c2, s3 = g["s0"], g["c1"], g["c2"], g["s3"]
+        hl = 4.1 * px_per_pt; hw = hl * 0.34
+        u0 = s0 - c1; u0 /= (np.linalg.norm(u0) + 1e-9); u3 = s3 - c2; u3 /= (np.linalg.norm(u3) + 1e-9)
+        sh0 = s0 - u0 * (hl * 0.72); sh3 = s3 - u3 * (hl * 0.72)
+        path = mpath.Path([sh0, c1, c2, sh3], [mpath.Path.MOVETO, mpath.Path.CURVE4, mpath.Path.CURVE4, mpath.Path.CURVE4])
+        p_arc = mpatches.PathPatch(path, facecolor="none", edgecolor=col, lw=lw_n, linestyle=ls, capstyle="round",
+                                   path_effects=[pe.withStroke(linewidth=lw_n + 0.95, foreground="white", alpha=0.82)], zorder=6)
+        p_arc.set_gid(f"NOESY_{g['category']}"); axB.add_patch(p_arc)
+        for tip, ud in ((s0, u0), (s3, u3)):
+            perp = np.array([-ud[1], ud[0]]); bc = tip - ud * hl; nt = tip - ud * (hl * 0.72)
+            ph = mpatches.Polygon(np.array([tip, bc + perp * hw, nt, bc - perp * hw]), closed=True, facecolor=col, edgecolor=col, lw=0.15, zorder=8)
+            ph.set_gid(f"NOESY_{g['category']}_head"); axB.add_patch(ph)
+
+    for tex, disp, nm, dx, dy in h_labels_placed:
+        p, _ = pt_px(nm)
+        t_o = axB.text(p[0] + dx, p[1] + dy, tex, fontsize=pb["label_font_pt"], fontweight="bold", color=pb["label_color"],
+                       ha="center", va="center", path_effects=[pe.withStroke(linewidth=1.30, foreground="white", alpha=0.92)], zorder=10)
+        t_o.set_gid(f"H_Label_{nm}")
+    axB.set_xlim(0, CW); axB.set_ylim(CH, 0); axB.set_aspect("equal"); axB.axis("off")
+
+    axO = fig.add_axes([0, 0, 1, 1], facecolor="none"); axO.set_gid("Legend_And_Titles")
+    axO.set_xlim(0, FIG_W); axO.set_ylim(0, FIG_H); axO.axis("off")
+    axO.text(xA_off + 0.02, FIG_H - 0.16, "(A)", fontsize=11.5, fontweight="bold", ha="left", va="center")
+    axO.text(xA_off + in_wA + GAP_IN + 0.02, FIG_H - 0.16, "(B)", fontsize=11.5, fontweight="bold", ha="left", va="center")
+    axO.text(xA_off + 0.48 * in_wA, 0.44, cid, fontsize=10.5, fontweight="bold", ha="center", va="center")
+    axO.text(xA_off + in_wA + GAP_IN + 0.50 * in_wB, 0.44, cid, fontsize=10.5, fontweight="bold", ha="center", va="center")
+
+    y_leg = 0.16
+    axO.plot([0.24, FIG_W - 0.24], [y_leg + 0.145, y_leg + 0.145], color="#D8D8D8", lw=0.6)
+    def leg_arr(x0l, col, lw, ls_spec, dbl=False):
+        p0 = np.array([x0l, y_leg - 0.01]); p3 = np.array([x0l + 0.30, y_leg - 0.01])
+        Q = np.array([x0l + 0.15, y_leg + 0.042]); c1 = p0 + 0.6 * (Q - p0); c2 = p3 + 0.6 * (Q - p3)
+        hl, hw = 0.060, 0.023
+        u3 = p3 - c2; u3 /= np.linalg.norm(u3); u0 = p0 - c1; u0 /= np.linalg.norm(u0)
+        s0 = p0 - u0 * (hl * 0.7) if dbl else p0; s3 = p3 - u3 * (hl * 0.7)
+        ls = "-" if ls_spec == "-" else (0, tuple(ls_spec))
+        axO.add_patch(mpatches.PathPatch(mpath.Path([s0, c1, c2, s3], [mpath.Path.MOVETO, mpath.Path.CURVE4, mpath.Path.CURVE4, mpath.Path.CURVE4]), facecolor="none", edgecolor=col, lw=lw, linestyle=ls, capstyle="round"))
+        for tip, ud in ([(p0, u0), (p3, u3)] if dbl else [(p3, u3)]):
+            perp = np.array([-ud[1], ud[0]]); bc = tip - ud * hl; nt = tip - ud * (hl * 0.72)
+            axO.add_patch(mpatches.Polygon(np.array([tip, bc + perp * hw, nt, bc - perp * hw]), closed=True, facecolor=col, edgecolor=col, lw=0.1))
+
+    # Dynamic legend slots (only include active NOESY categories!)
+    active_cats = [c for c in ("beta", "alpha", "interdomain") if any(g["category"] == c for g in noesy_geoms)]
+    leg_items = [("cosy", "COSY"), ("hmbc", "HMBC")] + [(c, nst[c]["legend"]) for c in active_cats]
+    span = FIG_W - 0.70
+    step = span / len(leg_items)
+    for idx_l, (kind, ltxt) in enumerate(leg_items):
+        xl = 0.35 + idx_l * step
+        if kind == "cosy":
+            axO.plot([xl, xl + 0.26], [y_leg, y_leg], color=pa["cosy_color"], lw=2.0, solid_capstyle="round")
+            axO.text(xl + 0.32, y_leg, ltxt, fontsize=8.5, fontweight="bold", ha="left", va="center")
+        elif kind == "hmbc":
+            leg_arr(xl, pa["hmbc_color"], 0.70, "-", dbl=False)
+            axO.text(xl + 0.35, y_leg, ltxt, fontsize=8.5, fontweight="bold", ha="left", va="center")
+        else:
+            leg_arr(xl, nst[kind]["color"], lw_n, nst[kind]["mpl_ls"], dbl=True)
+            axO.text(xl + 0.35, y_leg, ltxt, fontsize=8.5, fontweight="bold", ha="left", va="center")
+
+    fig.savefig(out_dir / f"{sid}_Fig1_Combined.pdf", format="pdf", dpi=600, facecolor="white")
+    fig.savefig(out_dir / f"{sid}_Fig1_Combined.png", format="png", dpi=600, facecolor="white")
+    fig.savefig(bd / f"Fig1_Combined_{sid}.svg", format="svg", dpi=600, facecolor="white")
+    plt.close(fig)
+
+    # Cropped Panel A transparent PNG for PPTX & Studio HTML PPTX export
+    figA = plt.figure(figsize=(in_wA, in_h), dpi=600, facecolor="none")
+    axAc = figA.add_axes([0, 0, 1, 1], facecolor="none")
+    render_cdxml_on_ax(axAc, cdxml_a, skip_legend=True, skip_title=True, title_text=cid, auto_crop=not has_wh_a)
+    axAc.set_xlim(A_X0, A_X1); axAc.set_ylim(A_Y1, A_Y0)
+    panelA_crop = bd / f"_tmp_{sid}_Fig1A_cropped.png"
+    figA.savefig(panelA_crop, dpi=600, transparent=True); plt.close(figA)
+
+    # 2. Native Editable Layered PowerPoint (.pptx)
+    NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    EMU_IN, EMU_PT = 914400, 12700
+    suid = [5000]
+    nsid = lambda: (suid.__setitem__(0, suid[0] + 1) or str(suid[0]))
+
+    def ppt_bez(slide, pts_in, col_hex, lw_pt=1.3, dash="solid", dbl=True, name="Arrow"):
+        xs = [p[0] for p in pts_in]; ys = [p[1] for p in pts_in]
+        mx0, mx1 = min(xs) - 0.02, max(xs) + 0.02; my0, my1 = min(ys) - 0.02, max(ys) + 0.02
+        bw, bh = max(mx1 - mx0, 0.05), max(my1 - my0, 0.05)
+        loc = [(int(round((p[0] - mx0) / bw * 10000)), int(round((p[1] - my0) / bh * 10000))) for p in pts_in]
+        he = '<a:headEnd type="triangle" w="med" len="med"/>' if dbl else '<a:headEnd type="none"/>'
+        xml = f'''<p:sp xmlns:p="{NS_P}" xmlns:a="{NS_A}"><p:nvSpPr><p:cNvPr id="{nsid()}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{int(mx0*EMU_IN)}" y="{int(my0*EMU_IN)}"/><a:ext cx="{int(bw*EMU_IN)}" cy="{int(bh*EMU_IN)}"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="10000" b="10000"/><a:pathLst><a:path w="10000" h="10000" fill="none"><a:moveTo><a:pt x="{loc[0][0]}" y="{loc[0][1]}"/></a:moveTo><a:cubicBezTo><a:pt x="{loc[1][0]}" y="{loc[1][1]}"/><a:pt x="{loc[2][0]}" y="{loc[2][1]}"/><a:pt x="{loc[3][0]}" y="{loc[3][1]}"/></a:cubicBezTo></a:path></a:pathLst></a:custGeom><a:noFill/><a:ln w="{int(lw_pt*EMU_PT)}" cap="rnd"><a:solidFill><a:srgbClr val="{col_hex.lstrip('#')}"/></a:solidFill><a:prstDash val="{dash}"/>{he}<a:tailEnd type="triangle" w="med" len="med"/></a:ln></p:spPr></p:sp>'''
+        slide.shapes._spTree.append(etree.fromstring(xml))
+
+    def ppt_tb(slide, cx, cy, txt, fpt=9.0, align=PP_ALIGN.CENTER, w=0.68, h=0.22):
+        tb = slide.shapes.add_textbox(Inches(cx - 0.5 * w), Inches(cy - 0.5 * h), Inches(w), Inches(h))
+        tf = tb.text_frame; tf.word_wrap = False; tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = Inches(0)
+        p = tf.paragraphs[0]; p.alignment = align
+        if txt.startswith("H3-"):
+            for part, sub in [("H", False), ("3", True), (txt[2:], False)]:
+                r = p.add_run(); r.text = part; r.font.name = "Arial"; r.font.size = Pt(fpt); r.font.bold = True
+                r.font.color.rgb = RGBColor(0x1A, 0x1A, 0x1A)
+                if sub: r._r.get_or_add_rPr().set("baseline", "-25000")
+        else:
+            r = p.add_run(); r.text = txt; r.font.name = "Arial"; r.font.size = Pt(fpt); r.font.bold = True
+            r.font.color.rgb = RGBColor(0x1A, 0x1A, 0x1A)
+
+    def fill_ppt_b(slide, bx, by, bw, bh, fpt=9.0, lw=1.35):
+        slide.shapes.add_picture(str(crop_png), Inches(bx), Inches(by), width=Inches(bw), height=Inches(bh))
+        sx, sy = bw / CW, bh / CH
+        for g in noesy_geoms:
+            st = nst[g["category"]]
+            pts_i = [(bx + p[0] * sx, by + p[1] * sy) for p in (g["s0"], g["c1"], g["c2"], g["s3"])]
+            ppt_bez(slide, pts_i, st["color"], lw_pt=lw, dash=st["ppt_dash"], dbl=True, name=f"NOESY_{g['category']}_{g['h1']}_{g['h2']}")
+        for _, disp, nm, dx, dy in h_labels_placed:
+            p, _ = pt_px(nm)
+            ppt_tb(slide, bx + (p[0] + dx) * sx, by + (p[1] + dy) * sy, disp, fpt=fpt)
+
+    prs = Presentation(); prs.slide_width = Inches(10.0); prs.slide_height = Inches(5.0)
+    s1 = prs.slides.add_slide(prs.slide_layouts[6])
+    sc1 = min(1.12, 9.2 / (in_wA + GAP_IN + in_wB))
+    wA1, hA1, wB1, hB1 = in_wA * sc1, in_h * sc1, in_wB * sc1, in_h * sc1
+    xA1 = 0.5 * (10.0 - (wA1 + 0.25 + wB1)); xB1 = xA1 + wA1 + 0.25; y1_p = 0.52
+    s1.shapes.add_picture(str(panelA_crop), Inches(xA1), Inches(y1_p), width=Inches(wA1), height=Inches(hA1))
+    fill_ppt_b(s1, xB1, y1_p, wB1, hB1, fpt=round(lbl_pt * sc1, 1), lw=round(lw_n * sc1 * 1.15, 2))
+    ppt_tb(s1, xA1 + 0.18, 0.30, "(A)", fpt=12.5, w=0.4); ppt_tb(s1, xB1 + 0.18, 0.30, "(B)", fpt=12.5, w=0.4)
+    ppt_tb(s1, xA1 + 0.5 * wA1, y1_p + hA1 + 0.16, cid, fpt=11.0, w=1.0)
+    ppt_tb(s1, xB1 + 0.5 * wB1, y1_p + hB1 + 0.16, cid, fpt=11.0, w=1.0)
+    # Editable bottom legend bar on Slide 1
+    y_pl = 4.62
+    ppt_bez(s1, [(0.35, y_pl - 0.18), (3.5, y_pl - 0.18), (6.5, y_pl - 0.18), (9.65, y_pl - 0.18)], "#D8D8D8", lw_pt=0.7, dash="solid", dbl=False, name="Legend_Divider")
+    # Remove arrowhead on divider via replacing tailEnd on last appended shape
+    s1.shapes._spTree[-1].find(f".//{{{NS_A}}}tailEnd").set("type", "none")
+    span_p = 9.10; step_p = span_p / len(leg_items)
+    for idx_l, (kind, ltxt) in enumerate(leg_items):
+        xl = 0.45 + idx_l * step_p
+        if kind == "cosy":
+            ppt_bez(s1, [(xl, y_pl), (xl + 0.11, y_pl), (xl + 0.22, y_pl), (xl + 0.32, y_pl)], pa["cosy_color"], lw_pt=2.2, dash="solid", dbl=False, name="Legend_COSY")
+            s1.shapes._spTree[-1].find(f".//{{{NS_A}}}tailEnd").set("type", "none")
+            ppt_tb(s1, xl + 0.85, y_pl, ltxt, fpt=8.5, align=PP_ALIGN.LEFT, w=1.0)
+        elif kind == "hmbc":
+            ppt_bez(s1, [(xl, y_pl + 0.02), (xl + 0.11, y_pl - 0.06), (xl + 0.23, y_pl - 0.06), (xl + 0.34, y_pl + 0.02)], pa["hmbc_color"], lw_pt=1.0, dash="solid", dbl=False, name="Legend_HMBC")
+            ppt_tb(s1, xl + 0.88, y_pl, ltxt, fpt=8.5, align=PP_ALIGN.LEFT, w=1.0)
+        else:
+            st_l = nst[kind]
+            ppt_bez(s1, [(xl, y_pl + 0.02), (xl + 0.11, y_pl - 0.06), (xl + 0.23, y_pl - 0.06), (xl + 0.34, y_pl + 0.02)], st_l["color"], lw_pt=1.25, dash=st_l["ppt_dash"], dbl=True, name=f"Legend_NOESY_{kind}")
+            ppt_tb(s1, xl + 1.15, y_pl, ltxt, fpt=8.5, align=PP_ALIGN.LEFT, w=1.55)
+
+    s2 = prs.slides.add_slide(prs.slide_layouts[6])
+    hB2 = 4.05; wB2 = min(8.8, hB2 * (CW / CH)); hB2 = wB2 * (CH / CW)
+    fill_ppt_b(s2, 0.5 * (10.0 - wB2), 0.35, wB2, hB2, fpt=round(lbl_pt * (hB2 / in_h), 1), lw=round(lw_n * (hB2 / in_h) * 1.15, 2))
+    tb_tip = s2.shapes.add_textbox(Inches(0.35), Inches(4.55), Inches(9.3), Inches(0.35))
+    rn = tb_tip.text_frame.paragraphs[0].add_run()
+    rn.text = f"编辑提示：本页全部 NOESY 箭头与 H- 标注均为原生可编辑矢量对象（可直接拖拽、改色、右键“编辑顶点”）；如需增删氢、增删连线或换 3D 视角并一键导出 PPT，用浏览器打开 {sid}_3D_NOESY_Studio.html 即可。"
+    rn.font.name = "SimSun"; rn.font.size = Pt(8.5); rn.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+
+    pptx_out = out_dir / f"{sid}_Fig1_Editable.pptx"
+    prs.save(pptx_out)
+
+    # 3. Interactive Offline 3D NOESY Studio (.html) with built-in PNG/SVG/PPTX export & PyMOL JSON round-trip
+    mol2_lines = Path(meta["mol2_path"]).read_text(encoding="utf-8").splitlines()
+    v_atoms, v_bonds, mode = [], [], None
+    keep_set = set(meta["keep_hs"]); idx_map = {}
+    jnp_by_mol2 = {v: k for k, v in meta.get("jnp_heavy_names", {}).items()}
+    h_lbl_by_mol2 = {nm: disp for _, disp, nm, _, _ in h_labels_placed}
+    for ln in mol2_lines:
+        s = ln.strip()
+        if s == "@<TRIPOS>ATOM": mode = "A"; continue
+        if s == "@<TRIPOS>BOND": mode = "B"; continue
+        if s.startswith("@<TRIPOS>"): mode = None; continue
+        if mode == "A" and s:
+            ps = s.split(); nm = ps[1]; el = ps[5]
+            lbl_d = h_lbl_by_mol2.get(nm, jnp_by_mol2.get(nm, nm))
+            idx_map[nm] = len(v_atoms)
+            v_atoms.append({"name": nm, "jnp": lbl_d, "el": el, "xyz": [float(ps[2]), float(ps[3]), float(ps[4])], "keyH": nm in keep_set, "parent": None, "h_lbl": None})
+        elif mode == "B" and s:
+            ps = s.split(); bo_v = 1 if ps[3].lower() == "ar" else int(float(ps[3])); v_bonds.append([int(ps[1]) - 1, int(ps[2]) - 1, bo_v])
+    # Assign smart parent JNP label + smart H label for EVERY H in the molecule (so user can toggle ANY H!)
+    parent_hs: dict[int, list[int]] = {}
+    for bi, bj, _ in v_bonds:
+        if v_atoms[bi]["el"] == "H" and v_atoms[bj]["el"] != "H":
+            parent_hs.setdefault(bj, []).append(bi)
+        elif v_atoms[bj]["el"] == "H" and v_atoms[bi]["el"] != "H":
+            parent_hs.setdefault(bi, []).append(bj)
+    for pi, h_idxs in parent_hs.items():
+        pa_el = v_atoms[pi]["el"]; pa_jnp = v_atoms[pi]["jnp"].replace("'", "′")
+        p_disp = f"C-{pa_jnp}" if pa_el == "C" else pa_jnp
+        for rank, hi in enumerate(h_idxs):
+            v_atoms[hi]["parent"] = p_disp
+            nm_h = v_atoms[hi]["name"]
+            if nm_h in h_lbl_by_mol2:
+                v_atoms[hi]["h_lbl"] = h_lbl_by_mol2[nm_h]
+            elif pa_el != "C":
+                v_atoms[hi]["h_lbl"] = pa_jnp
+            elif len(h_idxs) == 1:
+                v_atoms[hi]["h_lbl"] = f"H-{pa_jnp}"
+            elif len(h_idxs) == 2:
+                v_atoms[hi]["h_lbl"] = f"H-{pa_jnp}{'ab'[rank]}"
+            else:
+                v_atoms[hi]["h_lbl"] = f"H3-{pa_jnp}"
+    arr3 = np.array([a["xyz"] for a in v_atoms]); c3 = 0.5 * (arr3.min(axis=0) + arr3.max(axis=0))
+    for a in v_atoms: a["xyz"] = [round(a["xyz"][i] - float(c3[i]), 4) for i in range(3)]
+    studio_scale = 600.0 / max(1.0, float(min(CW, CH)))
+    v_noesy = [
+        {"i": idx_map[g["name1"]], "j": idx_map[g["name2"]], "cat": g["category"], "bulge": round(float(g["bulge"]) * studio_scale, 1)}
+        for g in noesy_geoms if g["name1"] in idx_map and g["name2"] in idx_map
+    ]
+    v_label_offsets = {
+        str(idx_map[nm]): [round(dx * studio_scale, 1), round(dy * studio_scale, 1)]
+        for _, _, nm, dx, dy in h_labels_placed if nm in idx_map
+    }
+    all_presets = json.loads(PRESETS_PATH.read_text(encoding="utf-8"))
+    vdata = {
+        "compound": cid, "safe_id": sid, "style": style_name, "presets": all_presets,
+        "R_init": meta["R_cam"], "zoom_init": float(overrides.get("zoom", 1.0)),
+        "atoms": v_atoms, "bonds": v_bonds, "noesy": v_noesy, "label_offsets": v_label_offsets,
+    }
+    html_str = render_studio_html(vdata, f"{cid} — 3D NOESY Interactive Studio ({style_name})", standalone=False)
+    html_out = out_dir / f"{sid}_3D_NOESY_Studio.html"
+    html_out.write_text(html_str, encoding="utf-8")
+
+    # Clean temp cropped files
+    for tmp in (crop_png, panelA_crop):
+        if tmp.is_file(): tmp.unlink()
+
+    print(f"[build-combined] Style={style_name} -> {sid}_Fig1_Combined.pdf/.png + {pptx_out.name} + {html_out.name}")
+    print(f"  💡 编辑提示：如需开关任意氢、增删/修改 α/β NOESY 箭头或换 3D 视角并一键导出高清图/可编辑 PPT，直接用浏览器打开 {html_out.name}；也可直接用 PowerPoint/WPS 打开 {pptx_out.name} 拖拽微调。")
+    if style_name == "JACS风":
+        print("  🎨 风格提示：当前默认按【JACS风】输出；如需经典黑粗 COSY / 蓝箭头 HMBC / 紫箭头 NOESY，可一键切换为【JNP风】（--style JNP风 或在 HTML 右上角一键切换）。")
+
+
+# ==============================================================================
+# SUBCOMMAND 6: BUILD-WORD (JOURNAL MANUSCRIPT .DOCX WITH SYNCED TABLE & FIG)
+# ==============================================================================
+_CHEM_RICH_RE = re.compile(
+    r"(?P<adduct>\[M[^\]]*\][+−-])"
+    r"|(?P<optrot>\[α\]\d+_[A-Za-z])"
+    r"|(?P<conc_c>\(c(?=\s+(?:\[|\d)))"
+    r"|(?P<lmax>λmax)"
+    r"|(?P<nmax>νmax)"
+    r"|(?P<logeps>log\s+ε)"
+    r"|(?P<cminv>cm[−-]1)"
+    r"|(?P<mz>(?<![A-Za-z])m/z(?![A-Za-z]))"
+    r"|(?P<rpow>(?<![A-Za-z])r[−-]\d+)"
+    r"|(?P<sphyb>(?<![A-Za-z0-9])sp[23](?![A-Za-z0-9]))"
+    r"|(?P<nJ>(?<![A-Za-z0-9′'])[1-4]J(?:HH|CH|CC|[0-9]+[′']?[ab]?(?:,[0-9]+[′']?[ab]?)+)?(?![A-Za-z0-9]))"
+    r"|(?P<Jsub>(?<![A-Za-z0-9′'])J[0-9]+[′']?[ab]?(?:,[0-9]+[′']?[ab]?)+(?![A-Za-z0-9]))"
+    r"|(?P<Jbare>(?<![A-Za-z0-9′'])J(?=\s*(?:=|in\b)))"
+    r"|(?P<dsub>δ[HC](?![A-Za-z0-9]))"
+    r"|(?P<dbare>δ)"
+    r"|(?P<nuc>(?<![A-Za-z0-9])(?:13C|15N|19F|31P|79Br|81Br|35Cl|37Cl|1H)(?![A-Za-z0-9]))"
+    r"|(?P<dsolv>\b(?:DMSO|acetone|Me2CO|pyridine|MeOH|THF)-d\d+\b)"
+    r"|(?P<ssolv>(?<![A-Za-z0-9])(?:CDCl3|CHCl3|CD3OD|CD3CN|CD2Cl2|C6D6|C5D5N|D2O|H2O)(?![A-Za-z0-9]))"
+    r"|(?P<formula>(?<![A-Za-z0-9′'\-])C\d+H\d+(?:[A-Z][a-z]?\d*)*[+−]?(?![A-Za-z0-9]))"
+    r"|(?P<hgrp>(?<![A-Za-z0-9])H[23](?=-\d))"
+    r"|(?P<chgrp>(?<![A-Za-z0-9])CH[23](?![A-Za-z0-9]))"
+    r"|(?P<cistrans>(?<![A-Za-z0-9])(?:cis|trans)(?=[-\s]))"
+)
+
+
+def cmd_build_word(
+    spec: dict,
+    out_dir: Path,
+    style_name: str,
+    preset: dict,
+    track_blue: bool = False,
+    table_layout: str = "auto",
+    word_out: str | None = None,
+) -> Path:
+    import docx
+    from docx.shared import Inches, Pt, Cm, RGBColor as DocRGB
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    cid = spec["compound_id"]; sid = safe_id(cid)
+    pa = preset["panel_a"]; pb = preset["panel_b"]; nst = pb["noesy_styles"]
+    coords_json = bdir(out_dir) / f"{sid}_pymol_coords.json"
+    prov = json.loads(coords_json.read_text(encoding="utf-8")).get("conformer_source", "3D conformer") if coords_json.is_file() else "3D conformer"
+    comb_png = out_dir / f"{sid}_Fig1_Combined.png"
+
+    doc = docx.Document()
+    for sec in doc.sections:
+        sec.top_margin = sec.bottom_margin = Cm(2.0); sec.left_margin = sec.right_margin = Cm(2.2)
+    sn = doc.styles["Normal"]; sn.font.name = "Times New Roman"; sn.font.size = Pt(10.5)
+    sn._element.rPr.rFonts.set(qn("w:eastAsia"), "SimSun"); sn.paragraph_format.line_spacing = 1.22
+
+    BLUE = DocRGB(0x00, 0x00, 0xFF) if track_blue else None
+
+    def ar(p, text, b=False, it=False, sup=False, sub=False, sz=10.5, col=None):
+        if not text:
+            return
+        r = p.add_run(text); r.bold = b; r.italic = it
+        if sup:
+            r.font.superscript = True
+        if sub:
+            r.font.subscript = True
+        r.font.size = Pt(sz); r.font.name = "Times New Roman"
+        r._element.rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+        if col is not None:
+            r.font.color.rgb = col
+
+    def _emit_digits_sub(p, token, b, it, sz, col):
+        for seg in re.split(r"(\d+)", token):
+            if not seg:
+                continue
+            ar(p, seg, b=b, it=it, sub=seg.isdigit(), sz=sz, col=col)
+
+    def ar_chem(p, text, b=False, it=False, sz=10.5, col=None):
+        """Render chemical prose with publication-grade sub/superscripts and italics."""
+        if not text:
+            return
+        pos = 0
+        for m in _CHEM_RICH_RE.finditer(text):
+            if m.start() > pos:
+                ar(p, text[pos:m.start()], b=b, it=it, sz=sz, col=col)
+            kind = m.lastgroup
+            tok = m.group(0)
+            if kind == "adduct":
+                body, chg = tok[:-1], ("−" if tok[-1] == "-" else tok[-1])
+                ar_chem(p, body, b=b, it=it, sz=sz, col=col)
+                ar(p, chg, b=b, it=it, sup=True, sz=sz, col=col)
+            elif kind == "optrot":
+                deg, line = tok[3:].split("_", 1)
+                ar(p, "[α]", b=b, it=it, sz=sz, col=col)
+                ar(p, deg, b=b, it=it, sup=True, sz=sz, col=col)
+                ar(p, line, b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "conc_c":
+                ar(p, "(", b=b, it=it, sz=sz, col=col)
+                ar(p, "c", b=b, it=True, sz=sz, col=col)
+            elif kind == "lmax":
+                ar(p, "λ", b=b, it=True, sz=sz, col=col)
+                ar(p, "max", b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "nmax":
+                ar(p, "ν", b=b, it=True, sz=sz, col=col)
+                ar(p, "max", b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "logeps":
+                ar(p, tok[:-1], b=b, it=it, sz=sz, col=col)
+                ar(p, "ε", b=b, it=True, sz=sz, col=col)
+            elif kind == "cminv":
+                ar(p, "cm", b=b, it=it, sz=sz, col=col)
+                ar(p, "−1", b=b, it=it, sup=True, sz=sz, col=col)
+            elif kind == "mz":
+                ar(p, "m", b=b, it=True, sz=sz, col=col)
+                ar(p, "/", b=b, it=it, sz=sz, col=col)
+                ar(p, "z", b=b, it=True, sz=sz, col=col)
+            elif kind == "rpow":
+                ar(p, "r", b=b, it=True, sz=sz, col=col)
+                ar(p, tok[1:].replace("-", "−"), b=b, it=it, sup=True, sz=sz, col=col)
+            elif kind == "sphyb":
+                ar(p, "sp", b=b, it=True, sz=sz, col=col)
+                ar(p, tok[2:], b=b, it=it, sup=True, sz=sz, col=col)
+            elif kind == "nJ":
+                ar(p, tok[0], b=b, it=it, sup=True, sz=sz, col=col)
+                ar(p, "J", b=b, it=True, sz=sz, col=col)
+                if len(tok) > 2:
+                    ar(p, tok[2:].replace("'", "′"), b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "Jsub":
+                ar(p, "J", b=b, it=True, sz=sz, col=col)
+                ar(p, tok[1:].replace("'", "′"), b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "Jbare":
+                ar(p, "J", b=b, it=True, sz=sz, col=col)
+            elif kind == "dsub":
+                ar(p, "δ", b=b, it=True, sz=sz, col=col)
+                ar(p, tok[1], b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "dbare":
+                ar(p, "δ", b=b, it=True, sz=sz, col=col)
+            elif kind == "nuc":
+                m_n = re.match(r"(\d+)([A-Za-z]+)", tok)
+                ar(p, m_n.group(1), b=b, it=it, sup=True, sz=sz, col=col)
+                ar(p, m_n.group(2), b=b, it=it, sz=sz, col=col)
+            elif kind == "dsolv":
+                base, dnum = tok.split("-d", 1)
+                _emit_digits_sub(p, base, b, it, sz, col)
+                ar(p, "-", b=b, it=it, sz=sz, col=col)
+                ar(p, "d", b=b, it=True, sz=sz, col=col)
+                ar(p, dnum, b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "ssolv":
+                _emit_digits_sub(p, tok, b, it, sz, col)
+            elif kind == "formula":
+                chg = tok[-1] if tok[-1] in ("+", "−") else ""
+                core = tok[:-1] if chg else tok
+                _emit_digits_sub(p, core, b, it, sz, col)
+                if chg:
+                    ar(p, chg, b=b, it=it, sup=True, sz=sz, col=col)
+            elif kind == "hgrp":
+                ar(p, "H", b=b, it=it, sz=sz, col=col)
+                ar(p, tok[1], b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "chgrp":
+                ar(p, "CH", b=b, it=it, sz=sz, col=col)
+                ar(p, tok[2], b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "cistrans":
+                ar(p, tok, b=b, it=True, sz=sz, col=col)
+            pos = m.end()
+        if pos < len(text):
+            ar(p, text[pos:], b=b, it=it, sz=sz, col=col)
+
+    # --- Title & Results and Discussion ---
+    p_t = doc.add_paragraph(); p_t.paragraph_format.space_after = Pt(6)
+    ar(p_t, f"Structure Elucidation of Compound {cid} ({style_name})", b=True, sz=13)
+    p_h = doc.add_paragraph(); p_h.paragraph_format.space_before = Pt(3); p_h.paragraph_format.space_after = Pt(3)
+    ar(p_h, "Results and Discussion — Structure Elucidation", b=True, sz=11)
+
+    if spec.get("elucidation_paragraphs"):
+        for para_txt in spec["elucidation_paragraphs"]:
+            p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p.paragraph_format.first_line_indent = Cm(0.75)
+            ar_chem(p, para_txt, col=BLUE)
+    else:
+        # Auto-generate crisp journal scaffold strictly from validated single-source data (ZERO fabricated numbers!)
+        hr = spec.get("hresims", {})
+        c_rows = [r for r in spec["rows"] if r.get("dC") is not None]
+        n_c = sum(1 for r in c_rows if r.get("ctype") == "C")
+        n_ch = sum(1 for r in c_rows if r.get("ctype") == "CH")
+        n_ch2 = sum(1 for r in c_rows if r.get("ctype") == "CH2")
+        n_ch3 = sum(1 for r in c_rows if r.get("ctype") == "CH3")
+        p1 = doc.add_paragraph(); p1.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p1.paragraph_format.first_line_indent = Cm(0.75)
+        app_str = spec.get("physical_data", {}).get("appearance", "[appearance]")
+        ar_chem(p1, f"Compound {cid} was obtained as {app_str}. Its molecular formula was established as {spec['formula']} ", col=BLUE)
+        if hr.get("obs"):
+            ar_chem(p1, f"by HRESIMS (m/z {hr['obs']} {hr.get('adduct','[M + H]+')}, calcd for {hr.get('formula_ion','')}, {hr.get('calc','')}), ", col=BLUE)
+        ar_chem(p1, f"corresponding to {spec.get('ihd','[x]')} indices of hydrogen deficiency and {spec.get('rings','[x]')} ring(s). ", col=BLUE)
+        ar_chem(p1, f"Analysis of the 1D and 2D NMR data (Table 1, {spec['solvent']}) revealed {len(c_rows)} carbon resonances comprising {n_c} nonprotonated carbons, {n_ch} methines, {n_ch2} methylenes, and {n_ch3} methyl groups. ", col=BLUE)
+        ar_chem(p1, f"The planar connectivity was unambiguously assembled from {len(spec['fig1a_cosy'])} 1H–1H COSY spin-system bonds and {len(spec['fig1a_hmbc'])} key HMBC correlations (Figure 1A), while the relative configuration was established from {len(spec['fig1b_noesy'])} diagnostic NOESY correlations mapped onto the {prov} (Figure 1B).", col=BLUE)
+
+    if comb_png.is_file():
+        p_im = doc.add_paragraph(); p_im.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_im.paragraph_format.space_before = Pt(4); p_im.paragraph_format.space_after = Pt(2)
+        p_im.add_run().add_picture(str(comb_png), width=Inches(6.45))
+        p_cap = doc.add_paragraph(); p_cap.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        p_cap.paragraph_format.space_after = Pt(8)
+        ar(p_cap, "Figure 1. ", b=True, sz=9.0)
+        active_cats = [c for c in ("beta", "alpha", "interdomain") if any(n["category"] == c for n in spec["fig1b_noesy"])]
+        cat_desc = "; ".join(nst[c]["caption"] for c in active_cats)
+        ar_chem(p_cap, f"(A) Key 1H–1H COSY ({pa['caption_cosy_desc']}) and HMBC ({pa['caption_hmbc_desc']}, H → C) correlations of ", sz=9.0, col=BLUE)
+        ar(p_cap, cid, b=True, sz=9.0, col=BLUE)
+        ar_chem(p_cap, ". (B) Key NOESY correlations of ", sz=9.0, col=BLUE)
+        ar(p_cap, cid, b=True, sz=9.0, col=BLUE)
+        ar_chem(p_cap, f" mapped onto the {prov} ({cat_desc}; non-participating aliphatic protons omitted for clarity).", sz=9.0, col=BLUE)
+
+    # --- Publication-Grade Three-Line Table 1 (7-col side-by-side for >16 rows; 3-col for <=16 rows) ---
+    doc.add_page_break()
+    p_tc = doc.add_paragraph()
+    p_tc.paragraph_format.space_before = Pt(2); p_tc.paragraph_format.space_after = Pt(4)
+    p_tc.paragraph_format.keep_with_next = True
+    ar_chem(
+        p_tc,
+        f"Table 1. 1H ({spec['freq_h_mhz']} MHz) and 13C ({spec['freq_c_mhz']} MHz) NMR Spectroscopic Data for {cid} in {spec['solvent']} (δ in ppm, J in Hz)",
+        b=True, sz=10.0,
+    )
+
+    rows = spec["rows"]
+    footnotes = spec.get("footnotes", {}) or {}
+    has_fn_a = "a" in footnotes
+    eff_layout = table_layout if table_layout != "auto" else spec.get("word_table_layout", "auto")
+    use_double = (eff_layout == "double") or (eff_layout == "auto" and len(rows) > 16)
+
+    if use_double:
+        custom_split = spec.get("word_table_split_index")
+        if isinstance(custom_split, int) and 1 <= custom_split < len(rows):
+            mid = custom_split
+        else:
+            mid = (len(rows) + 1) // 2
+            # Never split a diastereotopic CH2 (a/b) pair across left and right halves
+            if mid < len(rows) and rows[mid].get("dC") is None and rows[mid].get("ctype") is None and mid > 0 and rows[mid - 1].get("ctype") == "CH2":
+                mid += 1
+        left_rows = rows[:mid]
+        right_rows = rows[mid:]
+        n_data_rows = max(len(left_rows), len(right_rows))
+        col_widths = [850, 1304, 2324, 283, 850, 1304, 2324]  # Total 9239 dxa (~16.30 cm)
+        spacer_col = 3
+    else:
+        left_rows = rows
+        right_rows = []
+        n_data_rows = len(rows)
+        col_widths = [1200, 1800, 3800]  # Total 6800 dxa (~12.00 cm)
+        spacer_col = -1
+
+    n_cols = len(col_widths)
+    tbl = doc.add_table(rows=n_data_rows + 2, cols=n_cols)
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    tbl.autofit = False
+
+    # Configure <w:tblPr> in strict OOXML schema order
+    tblPr = tbl._tbl.tblPr
+    for tag in ("w:tblW", "w:jc", "w:tblBorders", "w:tblLayout", "w:tblCellMar"):
+        for old in tblPr.findall(qn(tag)):
+            tblPr.remove(old)
+    tblW = OxmlElement("w:tblW"); tblW.set(qn("w:w"), str(sum(col_widths))); tblW.set(qn("w:type"), "dxa")
+    jc = OxmlElement("w:jc"); jc.set(qn("w:val"), "center")
+    tblBorders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        b_el = OxmlElement(f"w:{edge}"); b_el.set(qn("w:val"), "nil"); tblBorders.append(b_el)
+    tblLayout = OxmlElement("w:tblLayout"); tblLayout.set(qn("w:type"), "fixed")
+    tblCellMar = OxmlElement("w:tblCellMar")
+    for side, val in (("top", "0"), ("left", "72"), ("bottom", "0"), ("right", "72")):
+        m_el = OxmlElement(f"w:{side}"); m_el.set(qn("w:w"), val); m_el.set(qn("w:type"), "dxa"); tblCellMar.append(m_el)
+    # Insert before w:tblLook if present so schema order is preserved
+    look_el = tblPr.find(qn("w:tblLook"))
+    for el in (tblW, jc, tblBorders, tblLayout, tblCellMar):
+        if look_el is not None:
+            look_el.addprevious(el)
+        else:
+            tblPr.append(el)
+
+    # Configure <w:tblGrid> exact column widths
+    tblGrid = tbl._tbl.tblGrid
+    for old_gc in list(tblGrid):
+        tblGrid.remove(old_gc)
+    for w_dxa in col_widths:
+        gc = OxmlElement("w:gridCol"); gc.set(qn("w:w"), str(w_dxa)); tblGrid.append(gc)
+
+    # Merge header cells BEFORE per-tc XML styling
+    tbl.cell(0, 0).merge(tbl.cell(1, 0))
+    tbl.cell(0, 1).merge(tbl.cell(0, 2))
+    if use_double:
+        tbl.cell(0, 4).merge(tbl.cell(1, 4))
+        tbl.cell(0, 5).merge(tbl.cell(0, 6))
+
+    # Helpers acting directly on raw <w:tc> elements (safe across vMerge/gridSpan)
+    def _set_tc_props(tc, width_dxa, top=None, bottom=None, shd_hex=None, v_align=None):
+        tcPr = tc.get_or_add_tcPr()
+        for tag in ("w:tcW", "w:tcBorders", "w:shd", "w:vAlign"):
+            for old in tcPr.findall(qn(tag)):
+                tcPr.remove(old)
+        # Preserve strict OOXML <w:tcPr> order: tcW -> gridSpan/vMerge -> tcBorders -> shd -> vAlign
+        tcW = OxmlElement("w:tcW"); tcW.set(qn("w:w"), str(width_dxa)); tcW.set(qn("w:type"), "dxa")
+        first_child = tcPr[0] if len(tcPr) else None
+        if first_child is not None:
+            first_child.addprevious(tcW)
+        else:
+            tcPr.append(tcW)
+        tb = OxmlElement("w:tcBorders")
+        for edge, sz in (("top", top), ("left", None), ("bottom", bottom), ("right", None)):
+            el = OxmlElement(f"w:{edge}")
+            if sz is None:
+                el.set(qn("w:val"), "nil")
+            else:
+                el.set(qn("w:val"), "single"); el.set(qn("w:sz"), str(sz))
+                el.set(qn("w:space"), "0"); el.set(qn("w:color"), "000000")
+            tb.append(el)
+        tcPr.append(tb)
+        if shd_hex:
+            shd = OxmlElement("w:shd")
+            shd.set(qn("w:val"), "clear"); shd.set(qn("w:color"), "auto"); shd.set(qn("w:fill"), shd_hex)
+            tcPr.append(shd)
+        if v_align:
+            va = OxmlElement("w:vAlign"); va.set(qn("w:val"), v_align)
+            tcPr.append(va)
+
+    def _tc_span(tc) -> int:
+        tcPr = tc.tcPr
+        if tcPr is not None:
+            gs = tcPr.find(qn("w:gridSpan"))
+            if gs is not None:
+                return int(gs.get(qn("w:val"), "1"))
+        return 1
+
+    # Apply row properties (tblHeader on header rows 0-1, cantSplit on every row) & exact <w:tc> geometry/borders/shading
+    for r_idx, row_obj in enumerate(tbl.rows):
+        tr = row_obj._tr
+        trPr = tr.get_or_add_trPr()
+        if r_idx in (0, 1):
+            trPr.append(OxmlElement("w:tblHeader"))
+        trPr.append(OxmlElement("w:cantSplit"))
+
+        is_last = (r_idx == n_data_rows + 1)
+        c_idx = 0
+        for tc in tr.tc_lst:
+            span = _tc_span(tc)
+            w_sum = sum(col_widths[c_idx:c_idx + span])
+            if c_idx == spacer_col:
+                _set_tc_props(tc, w_sum, top=None, bottom=None, shd_hex=None, v_align=None)
+            elif r_idx == 0:
+                bot_sz = 4 if span == 2 else None  # Thin 0.5 pt rule under compound ID; vMerge col gets bottom on row 1
+                _set_tc_props(tc, w_sum, top=10, bottom=bot_sz, shd_hex="F2F2F2", v_align="center")
+            elif r_idx == 1:
+                _set_tc_props(tc, w_sum, top=None, bottom=6, shd_hex="F2F2F2", v_align="center")
+            else:
+                _set_tc_props(tc, w_sum, top=None, bottom=(10 if is_last else None), shd_hex=None, v_align="center")
+            c_idx += span
+
+    def _fmt_cell_p(cell, align=WD_ALIGN_PARAGRAPH.CENTER):
+        p = cell.paragraphs[0]
+        p.alignment = align
+        p.paragraph_format.space_before = Pt(1.5)
+        p.paragraph_format.space_after = Pt(1.5)
+        p.paragraph_format.line_spacing = 1.05
+        return p
+
+    # Populate 2-row header(s)
+    header_blocks = [0, 4] if use_double else [0]
+    for base_c in header_blocks:
+        p_pos = _fmt_cell_p(tbl.cell(0, base_c), WD_ALIGN_PARAGRAPH.CENTER)
+        ar(p_pos, "position", b=True, sz=9.0)
+
+        p_cid = _fmt_cell_p(tbl.cell(0, base_c + 1), WD_ALIGN_PARAGRAPH.CENTER)
+        ar(p_cid, cid, b=True, sz=9.0)
+        if has_fn_a:
+            ar(p_cid, "a", it=True, sup=True, sz=9.0)
+
+        p_dc = _fmt_cell_p(tbl.cell(1, base_c + 1), WD_ALIGN_PARAGRAPH.CENTER)
+        ar(p_dc, "δ", it=True, sz=9.0); ar(p_dc, "C", sub=True, sz=9.0); ar(p_dc, ", type", sz=9.0)
+
+        p_dh = _fmt_cell_p(tbl.cell(1, base_c + 2), WD_ALIGN_PARAGRAPH.CENTER)
+        ar(p_dh, "δ", it=True, sz=9.0); ar(p_dh, "H", sub=True, sz=9.0)
+        ar(p_dh, " (", sz=9.0); ar(p_dh, "J", it=True, sz=9.0); ar(p_dh, " in Hz)", sz=9.0)
+
+    if use_double:
+        for r_i in range(n_data_rows + 2):
+            _fmt_cell_p(tbl.cell(r_i, spacer_col), WD_ALIGN_PARAGRAPH.CENTER)
+
+    def _fill_data_block(r_idx: int, base_c: int, item: dict | None):
+        p0 = _fmt_cell_p(tbl.cell(r_idx, base_c), WD_ALIGN_PARAGRAPH.CENTER)
+        p1 = _fmt_cell_p(tbl.cell(r_idx, base_c + 1), WD_ALIGN_PARAGRAPH.CENTER)
+        p2 = _fmt_cell_p(tbl.cell(r_idx, base_c + 2), WD_ALIGN_PARAGRAPH.LEFT)
+        if item is None:
+            return
+        ar(p0, str(item["pos"]).replace("'", "′"), sz=9.0, col=BLUE)
+        if item.get("dC") is not None:
+            ar(p1, f"{float(item['dC']):.1f}, ", sz=9.0, col=BLUE)
+            ctype = str(item.get("ctype") or "")
+            if ctype in ("CH2", "CH3"):
+                ar(p1, "CH", sz=9.0, col=BLUE)
+                ar(p1, ctype[2], sub=True, sz=9.0, col=BLUE)
+            else:
+                ar(p1, ctype, sz=9.0, col=BLUE)
+            if item.get("c_footnote"):
+                ar(p1, str(item["c_footnote"]), it=True, sup=True, sz=9.0, col=BLUE)
+        dh_str = str(item.get("dH") or "—").replace("'", "′")
+        ar(p2, dh_str, sz=9.0, col=BLUE)
+        if item.get("h_footnote") and dh_str != "—":
+            ar(p2, str(item["h_footnote"]), it=True, sup=True, sz=9.0, col=BLUE)
+
+    for i_r in range(n_data_rows):
+        _fill_data_block(i_r + 2, 0, left_rows[i_r] if i_r < len(left_rows) else None)
+        if use_double:
+            _fill_data_block(i_r + 2, 4, right_rows[i_r] if i_r < len(right_rows) else None)
+
+    # Rich-text Table 1 Footnotes immediately below table
+    if footnotes:
+        p_fn = doc.add_paragraph()
+        p_fn.paragraph_format.space_before = Pt(3)
+        p_fn.paragraph_format.space_after = Pt(8)
+        p_fn.paragraph_format.line_spacing = 1.10
+        for idx_f, fk in enumerate(sorted(footnotes.keys())):
+            if idx_f > 0:
+                ar(p_fn, " ", sz=8.5, col=BLUE)
+            ar(p_fn, str(fk), it=True, sup=True, sz=8.5, col=BLUE)
+            ar_chem(p_fn, str(footnotes[fk]), sz=8.5, col=BLUE)
+
+    # --- Experimental Section (with safe placeholders for unmeasured physical constants) ---
+    p_eh = doc.add_paragraph(); p_eh.paragraph_format.space_before = Pt(4); p_eh.paragraph_format.space_after = Pt(3)
+    exp_title = "Experimental Section — Spectroscopic & Crystallographic Data" if spec.get("xray_data") else "Experimental Section — Spectroscopic Data"
+    ar(p_eh, exp_title, b=True, sz=11)
+    p_ex = doc.add_paragraph(); p_ex.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p_ex.paragraph_format.first_line_indent = Cm(0.75)
+    pd = spec.get("physical_data", {})
+    ar(p_ex, f"Compound {cid}: ", b=True, it=True, sz=10)
+    ar_chem(
+        p_ex,
+        f"{pd.get('appearance','[appearance]')}; mp {pd.get('mp','[xxx–xxx]')} °C; [α]25_D {pd.get('opt_rot','[±xx.x] (c [0.10], MeOH)')}; UV (MeOH) λmax (log ε) {pd.get('uv','[xxx (x.xx)]')} nm; IR νmax {pd.get('ir','[xxxx, xxxx]')} cm−1; 1H NMR ({spec['freq_h_mhz']} MHz, {spec['solvent']}) and 13C NMR ({spec['freq_c_mhz']} MHz, {spec['solvent']}) data, see Table 1",
+        sz=10, col=BLUE,
+    )
+    hr = spec.get("hresims", {})
+    if hr.get("obs"):
+        iso_note = f" and {hr['isotope_peak']}" if hr.get("isotope_peak") else ""
+        ar_chem(p_ex, f"; HRESIMS m/z {hr['obs']} {hr.get('adduct','[M + H]+')} (calcd for {hr.get('formula_ion','')}, {hr.get('calc','')}){iso_note}.", sz=10, col=BLUE)
+    else:
+        ar_chem(p_ex, "; HRESIMS m/z [xxx.xxxx].", sz=10, col=BLUE)
+    if spec.get("xray_data"):
+        p_xr = doc.add_paragraph(); p_xr.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p_xr.paragraph_format.first_line_indent = Cm(0.75)
+        ar(p_xr, f"X-ray Crystallographic Data for {cid}: ", b=True, it=True, sz=10)
+        ar_chem(p_xr, spec["xray_data"], sz=10, col=BLUE)
+
+    # Final page appendix: Chemist NMR Elucidation Review & Uncertainties Memo (for internal verification, remove before submission)
+    doc.add_page_break()
+    p_ah = doc.add_paragraph(); p_ah.paragraph_format.space_before = Pt(4); p_ah.paragraph_format.space_after = Pt(4)
+    ar(p_ah, f"附：{cid} 解谱关键依据、疑难重叠区与待复查备忘（内部复查用，投稿前删除）", b=True, sz=10.5, col=BLUE)
+    custom_notes = spec.get("elucidation_review_notes")
+    if custom_notes:
+        for item_n in custom_notes:
+            p_n = doc.add_paragraph(); p_n.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            p_n.paragraph_format.space_before = Pt(2); p_n.paragraph_format.space_after = Pt(3)
+            if isinstance(item_n, dict):
+                ar(p_n, item_n.get("title", ""), b=True, sz=9.5, col=BLUE)
+                ar_chem(p_n, item_n.get("detail", ""), sz=9.5, col=BLUE)
+            else:
+                ar_chem(p_n, str(item_n), sz=9.5, col=BLUE)
+    else:
+        # Auto-detect closely spaced 13C resonances, multiplet/overlapped 1H signals, long NOESY pairs, and pending placeholders
+        c_list = [(r["pos"].replace("'", "′"), float(r["dC"])) for r in rows if r.get("dC") is not None]
+        c_list.sort(key=lambda x: x[1])
+        close_c = [f"C-{c_list[i][0]} ({c_list[i][1]:.1f}) / C-{c_list[i+1][0]} ({c_list[i+1][1]:.1f})"
+                   for i in range(len(c_list) - 1) if abs(c_list[i+1][1] - c_list[i][1]) <= 0.5]
+        ov_h = [f"H-{r['pos'].replace(chr(39), '′')} ({r['dH']})" for r in rows if any(k in r.get("dH", "") for k in ("m", "overlap"))]
+        long_noesy = []
+        if coords_json.is_file():
+            for rn in json.loads(coords_json.read_text(encoding="utf-8")).get("resolved_noesy", []):
+                if rn.get("dist_angstrom") and float(rn["dist_angstrom"]) > 4.0:
+                    long_noesy.append(f"{rn['h1']}↔{rn['h2']} ({rn['dist_angstrom']:.2f} Å)")
+        miss_pd = [k for k in ("mp", "opt_rot", "uv", "ir") if not spec.get("physical_data", {}).get(k)]
+        auto_items = [
+            ("1. 关键结构定死点：", f"全分子共 {len(c_list)} 个碳信号、{len(spec['fig1a_cosy'])} 条 COSY 键与 {len(spec['fig1a_hmbc'])} 条关键 HMBC（3D 构象来源：{prov}），复查时请优先核对季碳与杂原子邻位 HMBC 交叉峰的信噪比。"),
+            ("2. 潜在重叠与近邻信号区（复查原谱重点）：",
+             (f"近邻 13C（Δδ ≤ 0.5 ppm）：{', '.join(close_c[:8])}；" if close_c else "13C 信号间距均 > 0.5 ppm；") +
+             (f"1H 多重峰/疑似重叠位点：{', '.join(ov_h[:10])}（请结合 HSQC/COSY 精细放大核对裂分与积分）。" if ov_h else "1H 信号无显著多重峰重叠。")),
+            ("3. 3D 立体化学与异常距离预警：",
+             f"发现以下 NOESY 对在当前 3D 构象中距离 > 4.0 Å，请重点复查归属、柔顺构象或手性：{', '.join(long_noesy)}。" if long_noesy else "当前全部关键 NOESY 关联的 3D H···H 距离均 ≤ 4.0 Å，与所给相对构型一致；若存在近似共面/等距甲基或柔性侧链，建议额外结合 Karplus 偶合或 ECD/计算核磁复核。"),
+            ("4. 投稿前待补测与核验空项：",
+             f"Experimental Section 中尚缺实测理化常数：{', '.join(miss_pd)}（已以 [...] 占位，投稿前务必实测补全）。" if miss_pd else "Experimental Section 理化常数已填写，请最后核对 HRMS 实测误差（ppm）与溶剂基准峰。"),
+        ]
+        for hd, bd_txt in auto_items:
+            p_n = doc.add_paragraph(); p_n.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            p_n.paragraph_format.space_before = Pt(2); p_n.paragraph_format.space_after = Pt(3)
+            ar(p_n, hd, b=True, sz=9.5, col=BLUE); ar_chem(p_n, bd_txt, sz=9.5, col=BLUE)
+
+    # Append deterministic LSD-CEGAR global audit & blind-zone note if available
+    cegar_aud = spec.get("_cegar_audit")
+    if not cegar_aud:
+        milp_json_p = bd / f"Fig1A_{sid}_milp_audit.json"
+        if milp_json_p.is_file():
+            try:
+                cegar_aud = json.loads(milp_json_p.read_text(encoding="utf-8")).get("cegar")
+            except Exception:
+                cegar_aud = None
+    if isinstance(cegar_aud, dict) and (cegar_aud.get("enabled") or cegar_aud.get("uncoverable_bonds")):
+        uncov_b = cegar_aud.get("uncoverable_bonds") or []
+        if cegar_aud.get("enabled"):
+            if cegar_aud.get("certified_equivalent"):
+                c_txt = (
+                    f"已启用双向 LSD-CEGAR 全局认证：成图精选 HMBC 子集与实测全表在固定 1D/HSQC/COSY 约束下完全等价"
+                    f"（LSD 候选异构体数 Drawn = {cegar_aud.get('lsd_final_isomers')} == Full = {cegar_aud.get('lsd_full_isomers')}，"
+                    f"共 {cegar_aud.get('n_rounds')} 轮 / +{cegar_aud.get('total_cegar_cuts')} 条全局反例割，耗时 {cegar_aud.get('total_wall_s')} s）。"
+                )
+            else:
+                reason = cegar_aud.get("skipped_reason") or "未在轮次上限内完全收敛或全表达到 LSD 上限"
+                c_txt = (
+                    f"双向 LSD-CEGAR 审计提示：{reason}"
+                    f"（Drawn = {cegar_aud.get('lsd_final_isomers')} vs Full = {cegar_aud.get('lsd_full_isomers')}）。"
+                )
+        else:
+            c_txt = "当前使用局部联合 MILP 引擎（未检测到本地 LSD 3.5.3 二进制，未执行全局 CASE 枚举）。"
+        if uncov_b:
+            c_txt += f" 检测到 {len(uncov_b)} 条缺乏直接 2J/3J HMBC 覆盖的内部骨架/杂原子桥键（贫氢盲区，请结合高分辨质谱、化学位移或单晶/计算复核）：{', '.join(uncov_b)}。"
+        p_cg = doc.add_paragraph(); p_cg.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        p_cg.paragraph_format.space_before = Pt(2); p_cg.paragraph_format.space_after = Pt(3)
+        ar(p_cg, "CASE / LSD-CEGAR 全局证据审计：", b=True, sz=9.5, col=BLUE)
+        ar_chem(p_cg, c_txt, sz=9.5, col=BLUE)
+
+    out_docx = Path(word_out).resolve() if word_out else (out_dir / f"{sid}_Structure_Elucidation.docx")
+    out_docx.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(out_docx)
+    layout_tag = f"7-col side-by-side ({len(left_rows)}+{len(right_rows)} rows)" if use_double else f"3-col single ({len(rows)} rows)"
+    print(f"[build-word] Saved {out_docx} ({out_docx.stat().st_size} B, Table 1: {layout_tag})")
+    return out_docx
+
+
+# ==============================================================================
+# SUBCOMMAND 7: BUILD-SERIES-TABLES (JNP MULTI-COMPOUND / KNOWN-COMPOUND TABLES)
+# ==============================================================================
+def _norm_pos(pos: str) -> str:
+    return str(pos).strip().replace("'", "′").replace("″", "″")
+
+
+def _pos_sort_key(pos: str, first_seen: dict[str, int]) -> tuple:
+    p = _norm_pos(pos)
+    m = re.match(r"^(\d+)(′*)$", p)
+    if m:
+        return (len(m.group(2)), int(m.group(1)), first_seen.get(p, 9999), p)
+    return (10, 0, first_seen.get(p, 9999), p)
+
+
+def _format_compound_range(ids: list[str]) -> str:
+    if not ids:
+        return ""
+    if len(ids) == 1:
+        return ids[0]
+    if all(x.isdigit() for x in ids):
+        nums = [int(x) for x in ids]
+        if nums == list(range(nums[0], nums[0] + len(nums))):
+            return f"{ids[0]}–{ids[-1]}"
+    if len(ids) == 2:
+        return f"{ids[0]} and {ids[1]}"
+    return f"{ids[0]}–{ids[-1]}"
+
+
+def _normalize_series_spec(
+    series_spec: dict | None,
+    single_specs: list[dict] | None,
+    series_id_override: str | None = None,
+) -> dict:
+    """Accept either a lightweight series_spec.json OR a list of existing single-compound *_spec.json dicts."""
+    if series_spec is not None:
+        data = dict(series_spec)
+        compounds = [dict(c) for c in data.get("compounds", [])]
+    else:
+        compounds = [dict(s) for s in (single_specs or [])]
+        ids = [str(c["compound_id"]) for c in compounds]
+        solvs = {str(c.get("solvent", "")) for c in compounds if c.get("solvent")}
+        data = {
+            "series_id": series_id_override or f"Compounds_{_format_compound_range(ids)}",
+            "solvent": next(iter(solvs)) if len(solvs) == 1 else "",
+            "compounds": compounds,
+        }
+    if series_id_override:
+        data["series_id"] = series_id_override
+    if not compounds:
+        raise SystemExit("ERROR: build-series-tables requires at least 1 compound.")
+
+    # Resolve shared vs per-compound solvent
+    default_solv = str(data.get("solvent") or "")
+    for c in compounds:
+        if not c.get("solvent") and default_solv:
+            c["solvent"] = default_solv
+    all_solvs = [str(c.get("solvent") or "") for c in compounds if c.get("solvent")]
+    shared_solv = all_solvs[0] if (all_solvs and len(set(all_solvs)) == 1) else ""
+    data["shared_solvent"] = shared_solv
+
+    # Canonical master position list
+    first_seen: dict[str, int] = {}
+    idx_counter = 0
+    for c in compounds:
+        for r in c.get("rows", []):
+            p = _norm_pos(r["pos"])
+            if p not in first_seen:
+                first_seen[p] = idx_counter
+                idx_counter += 1
+    if data.get("positions"):
+        positions = [_norm_pos(p) for p in data["positions"]]
+    else:
+        positions = sorted(first_seen.keys(), key=lambda p: _pos_sort_key(p, first_seen))
+    data["positions"] = positions
+    data["compounds"] = compounds
+    return data
+
+
+def _prepare_nucleus_matrix(data: dict, nuc: str) -> dict:
+    """Build aligned position x compound cell matrix + automatic superscript footnotes for '13C' or '1H'."""
+    is_13c = (nuc == "13C")
+    compounds = data["compounds"]
+    positions = data["positions"]
+    shared_solv = data["shared_solvent"]
+
+    explicit_fn = dict(data.get("footnotes_13c" if is_13c else "footnotes_1h") or {})
+    freq_key = "freq_c_mhz" if is_13c else "freq_h_mhz"
+    hdr_fn_key = "header_footnote_13c" if is_13c else "header_footnote_1h"
+    cell_fn_key = "c_footnote" if is_13c else "h_footnote"
+
+    letters = [chr(ord("a") + i) for i in range(26)]
+    fn_map: dict[str, str] = {}
+    used_letters: set[str] = set()
+
+    def alloc_letter(preferred: str | None = None) -> str:
+        if preferred and preferred not in used_letters:
+            used_letters.add(preferred)
+            return preferred
+        for ch in letters:
+            if ch not in used_letters:
+                used_letters.add(ch)
+                return ch
+        raise ValueError("Exceeded 26 table footnotes")
+
+    # 1. Header footnotes (by frequency + optional solvent if not shared)
+    hdr_letters: list[str] = []
+    if explicit_fn and all(c.get(hdr_fn_key) for c in compounds):
+        for k, v in explicit_fn.items():
+            fn_map[k] = v
+            used_letters.add(k)
+        hdr_letters = [str(c.get(hdr_fn_key, "")) for c in compounds]
+    else:
+        sig_to_letter: dict[tuple, str] = {}
+        for c in compounds:
+            pref = c.get(hdr_fn_key)
+            freq = c.get(freq_key)
+            solv = "" if shared_solv else str(c.get("solvent") or "")
+            if pref and pref in explicit_fn:
+                if pref not in fn_map:
+                    fn_map[pref] = explicit_fn[pref]
+                    used_letters.add(pref)
+                hdr_letters.append(pref)
+                continue
+            if freq is None and not solv:
+                hdr_letters.append("")
+                continue
+            sig = (freq, solv)
+            if sig not in sig_to_letter:
+                lt = alloc_letter(pref)
+                sig_to_letter[sig] = lt
+                if pref and pref in explicit_fn:
+                    fn_map[lt] = explicit_fn[pref]
+                elif freq is not None and solv:
+                    fn_map[lt] = f"{freq} MHz for {nuc} NMR in {solv}."
+                elif freq is not None:
+                    fn_map[lt] = f"{freq} MHz for {nuc} NMR."
+                else:
+                    fn_map[lt] = f"Recorded in {solv}."
+            hdr_letters.append(sig_to_letter[sig])
+
+    # Reserve any remaining explicit footnotes
+    for k, v in explicit_fn.items():
+        if k not in fn_map:
+            fn_map[k] = v
+            used_letters.add(k)
+
+    # 2. Merge cell-level footnotes without colliding with header footnote letters
+    note_text_to_letter: dict[str, str] = {v.strip(): k for k, v in fn_map.items()}
+
+    def resolve_cell_fn(comp: dict, raw_key: str | None) -> str | None:
+        if not raw_key:
+            return None
+        rk = str(raw_key).strip()
+        if rk in explicit_fn:
+            return rk
+        comp_fns = comp.get("footnotes") or {}
+        if rk in comp_fns:
+            txt = str(comp_fns[rk]).strip()
+            if txt in note_text_to_letter:
+                return note_text_to_letter[txt]
+            lt = alloc_letter()
+            fn_map[lt] = txt
+            note_text_to_letter[txt] = lt
+            return lt
+        if rk in fn_map:
+            return rk
+        # Treat raw string itself as note text if > 2 chars
+        if len(rk) > 2:
+            if rk in note_text_to_letter:
+                return note_text_to_letter[rk]
+            lt = alloc_letter()
+            fn_map[lt] = rk
+            note_text_to_letter[rk] = lt
+            return lt
+        return rk
+
+    # 3. Assemble matrix[pos_idx][comp_idx]
+    comp_maps: list[dict[str, list[dict]]] = []
+    for c in compounds:
+        mp: dict[str, list[dict]] = {}
+        for r in c.get("rows", []):
+            mp.setdefault(_norm_pos(r["pos"]), []).append(r)
+        comp_maps.append(mp)
+
+    matrix: list[list[dict | None]] = []
+    has_any_data = False
+    for p in positions:
+        row_cells: list[dict | None] = []
+        for ci, c in enumerate(compounds):
+            entries = comp_maps[ci].get(p, [])
+            if is_13c:
+                hit = next((e for e in entries if e.get("dC") is not None), None)
+                if hit is None:
+                    row_cells.append(None)
+                else:
+                    has_any_data = True
+                    row_cells.append({
+                        "dC": float(hit["dC"]),
+                        "ctype": str(hit.get("ctype") or ""),
+                        "fn": resolve_cell_fn(c, hit.get(cell_fn_key)),
+                    })
+            else:
+                h_vals = []
+                for e in entries:
+                    dh = str(e.get("dH") or "").strip()
+                    if dh and dh not in ("—", "-"):
+                        h_vals.append((dh.replace("'", "′"), resolve_cell_fn(c, e.get(cell_fn_key))))
+                if not h_vals:
+                    row_cells.append(None)
+                else:
+                    has_any_data = True
+                    row_cells.append({"items": h_vals})
+        matrix.append(row_cells)
+
+    return {
+        "nuc": nuc,
+        "positions": positions,
+        "compound_ids": [str(c["compound_id"]) for c in compounds],
+        "hdr_letters": hdr_letters,
+        "matrix": matrix,
+        "footnotes": fn_map,
+        "has_any_data": has_any_data,
+        "shared_solvent": shared_solv,
+    }
+
+
+def cmd_build_series_tables(
+    series_spec: dict | None,
+    single_specs: list[dict] | None,
+    out_dir: Path,
+    which: str = "both",
+    table_num_1h: int = 1,
+    table_num_13c: int = 2,
+    series_id_override: str | None = None,
+    track_blue: bool = False,
+    word_out: str | None = None,
+    excel_out: str | None = None,
+) -> tuple[Path, Path]:
+    """Generate JNP-style multi-compound / known-compound 13C and 1H NMR comparison tables (Word + Excel)."""
+    import docx
+    from docx.shared import Pt, Cm, RGBColor as DocRGB
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.section import WD_ORIENT, WD_SECTION
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    import openpyxl
+    from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+
+    data = _normalize_series_spec(series_spec, single_specs, series_id_override=series_id_override)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sid = safe_id(data["series_id"])
+    c_ids = [str(c["compound_id"]) for c in data["compounds"]]
+    c_range = _format_compound_range(c_ids)
+    c_word = "Compound" if len(c_ids) == 1 else "Compounds"
+    shared_solv = data["shared_solvent"]
+
+    tables_to_build: list[tuple[str, dict, str]] = []
+    if which in ("both", "1h"):
+        m1h = _prepare_nucleus_matrix(data, "1H")
+        if m1h["has_any_data"] or which == "1h":
+            solv_part = f" in {shared_solv}" if shared_solv else ""
+            cap_1h = data.get("title_1h") or f"Table {table_num_1h}. 1H NMR Data for {c_word} {c_range} (δ in ppm, J in Hz){solv_part}"
+            tables_to_build.append(("1H", m1h, cap_1h))
+    if which in ("both", "13c"):
+        m13c = _prepare_nucleus_matrix(data, "13C")
+        if m13c["has_any_data"] or which == "13c":
+            solv_part = f" in {shared_solv}" if shared_solv else ""
+            cap_13c = data.get("title_13c") or f"Table {table_num_13c}. 13C NMR Data for {c_word} {c_range} (δ in ppm){solv_part}"
+            tables_to_build.append(("13C", m13c, cap_13c))
+
+    if not tables_to_build:
+        raise SystemExit("ERROR: No 13C or 1H NMR data found across provided compounds.")
+
+    # ---------- WORD (.docx) ----------
+    doc = docx.Document()
+    sn = doc.styles["Normal"]
+    sn.font.name = "Times New Roman"
+    sn.font.size = Pt(9.5)
+    sn._element.rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+    BLUE = DocRGB(0x00, 0x00, 0xFF) if track_blue else None
+
+    def ar(p, text, b=False, it=False, sup=False, sub=False, sz=9.0, col=None):
+        if not text:
+            return
+        r = p.add_run(text)
+        r.bold = b; r.italic = it
+        if sup:
+            r.font.superscript = True
+        if sub:
+            r.font.subscript = True
+        r.font.size = Pt(sz); r.font.name = "Times New Roman"
+        r._element.rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+        if col is not None:
+            r.font.color.rgb = col
+
+    def _emit_digits_sub(p, token, b, it, sz, col):
+        for seg in re.split(r"(\d+)", token):
+            if seg:
+                ar(p, seg, b=b, it=it, sub=seg.isdigit(), sz=sz, col=col)
+
+    def ar_chem(p, text, b=False, it=False, sz=9.0, col=None):
+        if not text:
+            return
+        pos = 0
+        for m in _CHEM_RICH_RE.finditer(text):
+            if m.start() > pos:
+                ar(p, text[pos:m.start()], b=b, it=it, sz=sz, col=col)
+            kind, tok = m.lastgroup, m.group(0)
+            if kind == "nuc":
+                mn = re.match(r"(\d+)([A-Za-z]+)", tok)
+                ar(p, mn.group(1), b=b, it=it, sup=True, sz=sz, col=col)
+                ar(p, mn.group(2), b=b, it=it, sz=sz, col=col)
+            elif kind == "dsolv":
+                base, dnum = tok.split("-d", 1)
+                _emit_digits_sub(p, base, b, it, sz, col)
+                ar(p, "-", b=b, it=it, sz=sz, col=col)
+                ar(p, "d", b=b, it=True, sz=sz, col=col)
+                ar(p, dnum, b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "ssolv":
+                _emit_digits_sub(p, tok, b, it, sz, col)
+            elif kind == "dbare":
+                ar(p, "δ", b=b, it=True, sz=sz, col=col)
+            elif kind == "dsub":
+                ar(p, "δ", b=b, it=True, sz=sz, col=col)
+                ar(p, tok[1], b=b, it=it, sub=True, sz=sz, col=col)
+            elif kind == "Jbare":
+                ar(p, "J", b=b, it=True, sz=sz, col=col)
+            elif kind == "chgrp":
+                ar(p, "CH", b=b, it=it, sz=sz, col=col)
+                ar(p, tok[2], b=b, it=it, sub=True, sz=sz, col=col)
+            else:
+                ar(p, tok, b=b, it=it, sz=sz, col=col)
+            pos = m.end()
+        if pos < len(text):
+            ar(p, text[pos:], b=b, it=it, sz=sz, col=col)
+
+    def ar_pos(p, pos_str, sz=8.5, col=None):
+        """Render position labels like '1', '1′', '19-OCH3', '4′-OH' with real chemical subscripts."""
+        s = _norm_pos(pos_str)
+        # Subscript digits attached to chemical group letters (OCH3, CH3, CH2, NH2, etc.)
+        parts = re.split(r"((?:O?CH|NH|N?CH|CH)[23])", s)
+        for seg in parts:
+            if not seg:
+                continue
+            m_g = re.match(r"^([A-Za-z]+)([23])$", seg)
+            if m_g:
+                ar(p, m_g.group(1), sz=sz, col=col)
+                ar(p, m_g.group(2), sub=True, sz=sz, col=col)
+            else:
+                ar(p, seg, sz=sz, col=col)
+
+    def _set_tc_jnp(tc, width_dxa, bottom_sz=None, shd_hex=None):
+        tcPr = tc.get_or_add_tcPr()
+        for tag in ("w:tcW", "w:tcBorders", "w:shd", "w:vAlign"):
+            for old in tcPr.findall(qn(tag)):
+                tcPr.remove(old)
+        tcW = OxmlElement("w:tcW"); tcW.set(qn("w:w"), str(width_dxa)); tcW.set(qn("w:type"), "dxa")
+        tcPr.append(tcW)
+        tb = OxmlElement("w:tcBorders")
+        for edge in ("top", "left", "bottom", "right"):
+            el = OxmlElement(f"w:{edge}")
+            if edge == "bottom" and bottom_sz is not None:
+                el.set(qn("w:val"), "single"); el.set(qn("w:sz"), str(bottom_sz))
+                el.set(qn("w:space"), "0"); el.set(qn("w:color"), "000000")
+            else:
+                el.set(qn("w:val"), "nil")
+            tb.append(el)
+        tcPr.append(tb)
+        if shd_hex:
+            shd = OxmlElement("w:shd")
+            shd.set(qn("w:val"), "clear"); shd.set(qn("w:color"), "auto"); shd.set(qn("w:fill"), shd_hex)
+            tcPr.append(shd)
+        va = OxmlElement("w:vAlign"); va.set(qn("w:val"), "center")
+        tcPr.append(va)
+
+    for t_idx, (nuc, tbl_data, caption) in enumerate(tables_to_build):
+        n_comp = len(tbl_data["compound_ids"])
+        use_landscape = (nuc == "13C" and n_comp >= 9) or (nuc == "1H" and n_comp >= 5)
+        if t_idx == 0:
+            sec = doc.sections[0]
+        else:
+            sec = doc.add_section(WD_SECTION.NEW_PAGE)
+        if use_landscape:
+            sec.orientation = WD_ORIENT.LANDSCAPE
+            sec.page_width, sec.page_height = Cm(29.7), Cm(21.0)
+            sec.left_margin = sec.right_margin = Cm(1.4)
+            sec.top_margin = sec.bottom_margin = Cm(1.6)
+            avail_dxa = 15250  # ~26.9 cm
+        else:
+            sec.orientation = WD_ORIENT.PORTRAIT
+            sec.page_width, sec.page_height = Cm(21.0), Cm(29.7)
+            sec.left_margin = sec.right_margin = Cm(1.4)
+            sec.top_margin = sec.bottom_margin = Cm(1.6)
+            avail_dxa = 10318  # ~18.2 cm
+
+        body_sz = 8.5 if (n_comp >= 7 or nuc == "1H") else 9.0
+        max_pos_len = max((len(p) for p in tbl_data["positions"]), default=2)
+        pos_w = max(560, min(1100, 420 + 85 * max_pos_len))
+        comp_w = max(900, (avail_dxa - pos_w) // max(1, n_comp))
+        col_widths = [pos_w] + [comp_w] * n_comp
+
+        # Caption (bold, exact JNP style)
+        p_cap = doc.add_paragraph()
+        p_cap.paragraph_format.space_before = Pt(2)
+        p_cap.paragraph_format.space_after = Pt(4)
+        p_cap.paragraph_format.keep_with_next = True
+        ar_chem(p_cap, caption, b=True, sz=10.0)
+
+        n_rows = len(tbl_data["positions"])
+        tbl = doc.add_table(rows=n_rows + 1, cols=n_comp + 1)
+        tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        tbl.autofit = False
+
+        tblPr = tbl._tbl.tblPr
+        for tag in ("w:tblW", "w:jc", "w:tblBorders", "w:tblLayout", "w:tblCellMar"):
+            for old in tblPr.findall(qn(tag)):
+                tblPr.remove(old)
+        tblW = OxmlElement("w:tblW"); tblW.set(qn("w:w"), str(sum(col_widths))); tblW.set(qn("w:type"), "dxa")
+        jc = OxmlElement("w:jc"); jc.set(qn("w:val"), "center")
+        tblBorders = OxmlElement("w:tblBorders")
+        for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            b_el = OxmlElement(f"w:{edge}"); b_el.set(qn("w:val"), "nil"); tblBorders.append(b_el)
+        tblLayout = OxmlElement("w:tblLayout"); tblLayout.set(qn("w:type"), "fixed")
+        tblCellMar = OxmlElement("w:tblCellMar")
+        for side, val in (("top", "15"), ("left", "55"), ("bottom", "15"), ("right", "55")):
+            m_el = OxmlElement(f"w:{side}"); m_el.set(qn("w:w"), val); m_el.set(qn("w:type"), "dxa"); tblCellMar.append(m_el)
+        look_el = tblPr.find(qn("w:tblLook"))
+        for el in (tblW, jc, tblBorders, tblLayout, tblCellMar):
+            if look_el is not None:
+                look_el.addprevious(el)
+            else:
+                tblPr.append(el)
+
+        tblGrid = tbl._tbl.tblGrid
+        for old_gc in list(tblGrid):
+            tblGrid.remove(old_gc)
+        for w_dxa in col_widths:
+            gc = OxmlElement("w:gridCol"); gc.set(qn("w:w"), str(w_dxa)); tblGrid.append(gc)
+
+        def _fmt_p(cell, align=WD_ALIGN_PARAGRAPH.CENTER):
+            p = cell.paragraphs[0]
+            p.alignment = align
+            p.paragraph_format.space_before = Pt(1.0)
+            p.paragraph_format.space_after = Pt(1.0)
+            p.paragraph_format.line_spacing = 1.04
+            return p
+
+        # Row 0: Shaded light-gray header bar (#E6E6E6), exact JNP screenshot look
+        tr0 = tbl.rows[0]._tr
+        trPr0 = tr0.get_or_add_trPr()
+        trPr0.append(OxmlElement("w:tblHeader"))
+        trPr0.append(OxmlElement("w:cantSplit"))
+        _set_tc_jnp(tbl.cell(0, 0)._tc, col_widths[0], bottom_sz=None, shd_hex="E6E6E6")
+        p_no = _fmt_p(tbl.cell(0, 0), WD_ALIGN_PARAGRAPH.CENTER)
+        ar(p_no, "no.", b=False, sz=body_sz)
+
+        for ci, cid_s in enumerate(tbl_data["compound_ids"]):
+            _set_tc_jnp(tbl.cell(0, ci + 1)._tc, col_widths[ci + 1], bottom_sz=None, shd_hex="E6E6E6")
+            p_h = _fmt_p(tbl.cell(0, ci + 1), WD_ALIGN_PARAGRAPH.CENTER)
+            ar(p_h, cid_s, b=True, sz=body_sz)
+            hl = tbl_data["hdr_letters"][ci]
+            if hl:
+                ar(p_h, hl, b=False, it=True, sup=True, sz=body_sz)
+
+        # Data rows (bottom rule ONLY on final row, matching screenshot)
+        for ri, pos_lbl in enumerate(tbl_data["positions"]):
+            r_obj = tbl.rows[ri + 1]
+            r_obj._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+            is_last = (ri == n_rows - 1)
+            bot_sz = 6 if is_last else None
+
+            _set_tc_jnp(tbl.cell(ri + 1, 0)._tc, col_widths[0], bottom_sz=bot_sz, shd_hex=None)
+            p_p = _fmt_p(tbl.cell(ri + 1, 0), WD_ALIGN_PARAGRAPH.LEFT)
+            ar_pos(p_p, pos_lbl, sz=body_sz, col=BLUE)
+
+            for ci in range(n_comp):
+                _set_tc_jnp(tbl.cell(ri + 1, ci + 1)._tc, col_widths[ci + 1], bottom_sz=bot_sz, shd_hex=None)
+                p_c = _fmt_p(tbl.cell(ri + 1, ci + 1), WD_ALIGN_PARAGRAPH.CENTER)
+                cell_val = tbl_data["matrix"][ri][ci]
+                if cell_val is None:
+                    continue
+                if nuc == "13C":
+                    ar(p_c, f"{cell_val['dC']:.1f}, ", sz=body_sz, col=BLUE)
+                    ct = cell_val["ctype"]
+                    if ct in ("CH2", "CH3"):
+                        ar(p_c, "CH", sz=body_sz, col=BLUE)
+                        ar(p_c, ct[2], sub=True, sz=body_sz, col=BLUE)
+                    else:
+                        ar(p_c, ct, sz=body_sz, col=BLUE)
+                    if cell_val.get("fn"):
+                        ar(p_c, cell_val["fn"], it=True, sup=True, sz=body_sz, col=BLUE)
+                else:
+                    items = cell_val["items"]
+                    for hi, (dh_txt, h_fn) in enumerate(items):
+                        if hi > 0:
+                            p_c.add_run().add_break()
+                        prefix = f"{chr(ord('a') + hi)}: " if len(items) > 1 and not re.match(r"^[ab]:", dh_txt) else ""
+                        ar(p_c, prefix + dh_txt, sz=body_sz, col=BLUE)
+                        if h_fn:
+                            ar(p_c, h_fn, it=True, sup=True, sz=body_sz, col=BLUE)
+
+        # Flowing rich-text footnotes directly below the bottom border
+        fns = tbl_data["footnotes"]
+        if fns:
+            p_fn = doc.add_paragraph()
+            p_fn.paragraph_format.space_before = Pt(3)
+            p_fn.paragraph_format.space_after = Pt(6)
+            p_fn.paragraph_format.line_spacing = 1.08
+            for fi, fk in enumerate(sorted(fns.keys())):
+                if fi > 0:
+                    ar(p_fn, " ", sz=8.5, col=BLUE)
+                ar(p_fn, fk, it=True, sup=True, sz=8.5, col=BLUE)
+                ar_chem(p_fn, fns[fk], sz=8.5, col=BLUE)
+
+    out_docx = Path(word_out).resolve() if word_out else (out_dir / f"{sid}_NMR_Series_Tables.docx")
+    out_docx.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(out_docx)
+
+    # ---------- EXCEL (.xlsx) ----------
+    def xrt(*parts):
+        blocks = []
+        for p in parts:
+            if isinstance(p, str):
+                blocks.append(TextBlock(InlineFont(rFont="Times New Roman", sz=9.5), p))
+            else:
+                txt = p[0]; b = p[1] if len(p) > 1 else False; it = p[2] if len(p) > 2 else False
+                va = p[3] if len(p) > 3 else None; sz = p[4] if len(p) > 4 else 9.5
+                blocks.append(TextBlock(InlineFont(rFont="Times New Roman", sz=sz, b=b, i=it, vertAlign=va), txt))
+        return CellRichText(*blocks)
+
+    def xrt_pos(pos_str: str):
+        s = _norm_pos(pos_str)
+        parts = re.split(r"((?:O?CH|NH|N?CH|CH)[23])", s)
+        out_p = []
+        for seg in parts:
+            if not seg:
+                continue
+            mg = re.match(r"^([A-Za-z]+)([23])$", seg)
+            if mg:
+                out_p.extend([mg.group(1), (mg.group(2), False, False, "subscript")])
+            else:
+                out_p.append(seg)
+        return xrt(*out_p) if any(isinstance(x, tuple) for x in out_p) else s
+
+    def xrt_dc(val: float, ct: str, fn: str | None):
+        parts: list = [f"{val:.1f}, "]
+        if ct in ("CH2", "CH3"):
+            parts += ["CH", (ct[2], False, False, "subscript")]
+        else:
+            parts += [ct]
+        if fn:
+            parts += [(fn, False, True, "superscript")]
+        return xrt(*parts)
+
+    def xrt_chem(text: str, b: bool = False, sz: float = 9.5):
+        parts: list = []
+        pos = 0
+        for m in _CHEM_RICH_RE.finditer(text):
+            if m.start() > pos:
+                parts.append((text[pos:m.start()], b, False, None, sz))
+            kind, tok = m.lastgroup, m.group(0)
+            if kind == "nuc":
+                mn = re.match(r"(\d+)([A-Za-z]+)", tok)
+                parts.append((mn.group(1), b, False, "superscript", sz))
+                parts.append((mn.group(2), b, False, None, sz))
+            elif kind == "dsolv":
+                base, dnum = tok.split("-d", 1)
+                for seg in re.split(r"(\d+)", base):
+                    if seg:
+                        parts.append((seg, b, False, "subscript" if seg.isdigit() else None, sz))
+                parts.append(("-", b, False, None, sz))
+                parts.append(("d", b, True, None, sz))
+                parts.append((dnum, b, False, "subscript", sz))
+            elif kind == "ssolv":
+                for seg in re.split(r"(\d+)", tok):
+                    if seg:
+                        parts.append((seg, b, False, "subscript" if seg.isdigit() else None, sz))
+            elif kind == "dbare":
+                parts.append(("δ", b, True, None, sz))
+            elif kind == "Jbare":
+                parts.append(("J", b, True, None, sz))
+            elif kind == "chgrp":
+                parts.append(("CH", b, False, None, sz))
+                parts.append((tok[2], b, False, "subscript", sz))
+            else:
+                parts.append((tok, b, False, None, sz))
+            pos = m.end()
+        if pos < len(text):
+            parts.append((text[pos:], b, False, None, sz))
+        return xrt(*parts) if parts else text
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    thin = Side(style="thin", color="000000")
+    fill_hdr = PatternFill(start_color="E6E6E6", end_color="E6E6E6", fill_type="solid")
+    font_reg = Font(name="Times New Roman", size=9.5)
+
+    for nuc, tbl_data, caption in tables_to_build:
+        ws = wb.create_sheet(title=f"{nuc}_Series_Table")
+        ws.sheet_view.showGridLines = False
+        n_comp = len(tbl_data["compound_ids"])
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=n_comp + 1)
+        ws.cell(1, 1).value = xrt_chem(caption, b=True, sz=10.5)
+        ws.cell(1, 1).alignment = Alignment(horizontal="left", vertical="center")
+        ws.row_dimensions[1].height = 22
+
+        c_no = ws.cell(2, 1, "no.")
+        c_no.font = font_reg; c_no.fill = fill_hdr; c_no.alignment = Alignment(horizontal="center", vertical="center")
+        for ci, cid_s in enumerate(tbl_data["compound_ids"]):
+            hl = tbl_data["hdr_letters"][ci]
+            ch = ws.cell(2, ci + 2)
+            ch.value = xrt((cid_s, True, False), (hl, False, True, "superscript")) if hl else xrt((cid_s, True, False))
+            ch.fill = fill_hdr; ch.alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[2].height = 19
+
+        n_rows = len(tbl_data["positions"])
+        for ri, pos_lbl in enumerate(tbl_data["positions"]):
+            er = ri + 3
+            is_last = (ri == n_rows - 1)
+            cp = ws.cell(er, 1)
+            cp.value = xrt_pos(pos_lbl)
+            if isinstance(cp.value, str):
+                cp.font = font_reg
+            cp.alignment = Alignment(horizontal="left", vertical="center")
+            if is_last:
+                cp.border = Border(bottom=thin)
+            for ci in range(n_comp):
+                cc = ws.cell(er, ci + 2)
+                cv = tbl_data["matrix"][ri][ci]
+                if cv is not None:
+                    if nuc == "13C":
+                        cc.value = xrt_dc(cv["dC"], cv["ctype"], cv.get("fn"))
+                    else:
+                        lines = []
+                        for hi, (dh_t, h_fn) in enumerate(cv["items"]):
+                            pref = f"{chr(ord('a') + hi)}: " if len(cv["items"]) > 1 and not re.match(r"^[ab]:", dh_t) else ""
+                            lines.append(f"{pref}{dh_t}" + (f"[{h_fn}]" if h_fn else ""))
+                        cc.value = "\n".join(lines)
+                        cc.font = font_reg
+                cc.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                if is_last:
+                    cc.border = Border(bottom=thin)
+            ws.row_dimensions[er].height = 16.5 if nuc == "13C" else 20
+
+        fns = tbl_data["footnotes"]
+        if fns:
+            fr = n_rows + 3
+            ws.merge_cells(start_row=fr, start_column=1, end_row=fr, end_column=n_comp + 1)
+            fn_parts = []
+            for fi, fk in enumerate(sorted(fns.keys())):
+                if fi > 0:
+                    fn_parts.append((" ", False, False, None, 8.5))
+                fn_parts.append((fk, False, True, "superscript", 8.5))
+                fn_rt = xrt_chem(fns[fk], b=False, sz=8.5)
+                if isinstance(fn_rt, CellRichText):
+                    fn_parts.extend(fn_rt)
+                else:
+                    fn_parts.append((str(fn_rt), False, False, None, 8.5))
+            blocks = []
+            for item_p in fn_parts:
+                if isinstance(item_p, TextBlock):
+                    blocks.append(item_p)
+                else:
+                    txt, b, it, va, sz = item_p
+                    blocks.append(TextBlock(InlineFont(rFont="Times New Roman", sz=sz, b=b, i=it, vertAlign=va), txt))
+            ws.cell(fr, 1).value = CellRichText(*blocks)
+            ws.cell(fr, 1).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            ws.row_dimensions[fr].height = 18
+
+        ws.column_dimensions["A"].width = 10
+        col_w = 13.5 if nuc == "13C" else 19.0
+        for ci in range(n_comp):
+            ws.column_dimensions[openpyxl.utils.get_column_letter(ci + 2)].width = col_w
+        ws.freeze_panes = "B3"
+
+    out_xlsx = Path(excel_out).resolve() if excel_out else (out_dir / f"{sid}_NMR_Series_Tables.xlsx")
+    out_xlsx.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out_xlsx)
+
+    built_tags = ", ".join(t[0] for t in tables_to_build)
+    print(f"[build-series-tables] Saved {out_docx} & {out_xlsx} ({len(data['compounds'])} compounds, {len(data['positions'])} positions, tables: {built_tags})")
+    return out_docx, out_xlsx
+
+
+def cmd_build_structure(
+    smiles: str,
+    compound_id: str,
+    out_dir: Path,
+    spec: dict | None = None,
+) -> tuple[Path, Path]:
+    """Pure-Python ACS Document 1996 plain 2D structure (.cdxml + 600-dpi .png) fallback.
+
+    Ideal for known compounds when desktop ChemDraw / chemdraw skill is unavailable.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sid = safe_id(compound_id)
+    mini_spec = dict(spec) if spec else {"compound_id": compound_id, "smiles": smiles}
+    if smiles:
+        mini_spec["smiles"] = smiles
+    pts, bonds, elems, nhyds = get_2d_geometry(mini_spec, bond_len=14.4)
+
+    all_xy = np.array(list(pts.values()))
+    mn = all_xy.min(axis=0)
+    OX, OY = 34.0, 28.0
+    for k in pts:
+        pts[k] = pts[k] - mn + np.array([OX, OY])
+    max_x = max(p[0] for p in pts.values())
+    max_y = max(p[1] for p in pts.values())
+    CANVAS_W = max_x + 34.0
+    CANVAS_H = max_y + 40.0
+
+    uid, zid = [200], [1]
+    nid_next = lambda: (uid.__setitem__(0, uid[0] + 1) or uid[0])
+    z_next = lambda: (zid.__setitem__(0, zid[0] + 1) or zid[0])
+
+    fid = nid_next()
+    node_ids: dict[str, int] = {}
+    flines = [f'  <fragment id="{fid}">']
+    pt_el_sym = {1: "H", 7: "N", 8: "O", 9: "F", 15: "P", 16: "S", 17: "Cl", 35: "Br", 53: "I"}
+    adj_pts: dict[str, list[np.ndarray]] = {k: [] for k in pts}
+    for j1, j2, _, _ in bonds:
+        adj_pts[j1].append(pts[j2])
+        adj_pts[j2].append(pts[j1])
+    for k, xy in pts.items():
+        nid = nid_next()
+        node_ids[k] = nid
+        z = z_next()
+        el = elems[k]
+        if el == 6:
+            flines.append(f'    <n id="{nid}" p="{xy[0]:.2f} {xy[1]:.2f}" Z="{z}"/>')
+        else:
+            sym = pt_el_sym.get(el, "X")
+            nh = nhyds.get(k, 0)
+            txt_lbl = sym if nh == 0 else (f"{sym}H" if nh == 1 else f"{sym}H{nh}")
+            js = "Center"
+            if adj_pts[k]:
+                dx_n = float(np.mean([p[0] for p in adj_pts[k]]) - xy[0])
+                js = "Right" if dx_n > 3.0 else ("Left" if dx_n < -3.0 else "Center")
+            if js == "Right" and nh >= 1:
+                txt_lbl = f"H{sym}" if nh == 1 else f"H{nh}{sym}"
+            nh_attr = f' NumHydrogens="{nh}"' if nh > 0 else ""
+            flines.append(
+                f'    <n id="{nid}" p="{xy[0]:.2f} {xy[1]:.2f}" Z="{z}" Element="{el}"{nh_attr}>'
+                f'<t id="{nid_next()}" p="{xy[0]:.2f} {xy[1]:.2f}" LabelJustification="{js}" Justification="{js}">'
+                f'<s font="3" size="10.0" color="3">{txt_lbl}</s></t></n>'
+            )
+    for j1, j2, ord_s, disp in bonds:
+        oa = f' Order="{ord_s}"' if ord_s != "1" else ""
+        da = f' Display="{disp}"' if disp else ""
+        flines.append(f'    <b id="{nid_next()}" Z="{z_next()}" B="{node_ids[j1]}" E="{node_ids[j2]}"{oa}{da}/>')
+    flines.append("  </fragment>")
+
+    els = [
+        "\n".join(flines),
+        f'  <t id="{nid_next()}" p="{0.5 * (OX + max_x):.2f} {max_y + 24:.2f}" Z="{z_next()}" IgnoreWarnings="yes" CaptionJustification="Center" Justification="Center" LineHeight="auto"><s font="3" size="10.0" color="3" face="1">{compound_id}</s></t>',
+    ]
+    xml = f'''<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >
+<CDXML CreationProgram="np-nmr-suite-v1.0"
+ BondLength="14.4" BondSpacing="18" ChainAngle="120"
+ LineWidth="0.68" BoldWidth="1.85" MarginWidth="1.6" HashSpacing="2.5"
+ LabelFont="3" LabelSize="10" CaptionFont="3" CaptionSize="10"
+ BoundingBox="0 0 {CANVAS_W:.0f} {CANVAS_H:.0f}">
+<colortable>
+  <color r="1.00" g="1.00" b="1.00"/>
+  <color r="0.00" g="0.00" b="0.00"/>
+</colortable>
+<fonttable>
+  <font id="3" charset="iso-8859-1" name="Arial"/>
+  <font id="4" charset="iso-8859-1" name="Times New Roman"/>
+</fonttable>
+<page id="1" BoundingBox="0 0 {CANVAS_W:.0f} {CANVAS_H:.0f}" Width="{CANVAS_W:.0f}" Height="{CANVAS_H:.0f}" HeaderPosition="36" FooterPosition="36" PrintTrimMarks="yes" HeightPages="1" WidthPages="1">
+''' + "\n".join(els) + "\n</page>\n</CDXML>\n"
+
+    cdxml_out = out_dir / f"{sid}_Structure.cdxml"
+    cdxml_out.write_text(xml, encoding="utf-8")
+
+    png_out = out_dir / f"{sid}_Structure.png"
+    fig = plt.figure(figsize=(CANVAS_W / 72.0, CANVAS_H / 72.0), dpi=600)
+    ax = fig.add_axes([0, 0, 1, 1])
+    render_cdxml_on_ax(ax, cdxml_out, title_text=compound_id)
+    fig.savefig(png_out, format="png", dpi=600, bbox_inches="tight", pad_inches=0.05)
+    plt.close(fig)
+    print(f"[build-structure] ACS 1996 CDXML -> {cdxml_out} & {png_out}")
+    return cdxml_out, png_out
+
+
+def _mol_from_cdxml_with_stereo(cdxml_path: Path) -> tuple[Chem.Mol, dict[int, str]]:
+    """Parse a ChemDraw .cdxml file into a sanitized heavy-atom RDKit Mol preserving 2D wedge/hash chirality
+    (including explicit wedged/hashed C-H bonds and abbreviated Fragment superatoms) plus any nearby number labels.
+    """
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(cdxml_path).getroot()
+    page = root.find("page")
+    if page is None:
+        raise SystemExit(f"ERROR: No <page> found in CDXML: {cdxml_path}")
+    frags = page.findall("fragment")
+    if not frags:
+        raise SystemExit(f"ERROR: No <fragment> found in CDXML: {cdxml_path}")
+    src_frag = max(frags, key=lambda f: len(f.findall("n")))
+
+    rw = Chem.RWMol()
+    id_to_idx: dict[str, int] = {}
+    node_xy: dict[str, tuple[float, float]] = {}
+    superatom_ext_map: dict[str, str] = {}
+
+    for n in src_frag.findall("n"):
+        nid = n.attrib["id"]
+        ntype = n.attrib.get("NodeType", "")
+        el = int(n.attrib.get("Element", "6"))
+        x, y = map(float, n.attrib.get("p", "0 0").split())
+
+        sub_frag = n.find("fragment")
+        if ntype == "Fragment" and sub_frag is not None:
+            sub_nodes = sub_frag.findall("n")
+            ext_pts = {sn.attrib["id"] for sn in sub_nodes if sn.attrib.get("NodeType") == "ExternalConnectionPoint"}
+            sub_ids: list[str] = []
+            for sn in sub_nodes:
+                if sn.attrib["id"] in ext_pts:
+                    continue
+                snid = f"{nid}__sub_{sn.attrib['id']}"
+                sel = int(sn.attrib.get("Element", "6"))
+                sx, sy = map(float, sn.attrib.get("p", f"{x} {y}").split())
+                node_xy[snid] = (sx, sy)
+                id_to_idx[snid] = rw.AddAtom(Chem.Atom(sel))
+                sub_ids.append(snid)
+            attach_snid = None
+            for sb in sub_frag.findall("b"):
+                b1, b2 = sb.attrib["B"], sb.attrib["E"]
+                if b1 in ext_pts and b2 not in ext_pts:
+                    attach_snid = f"{nid}__sub_{b2}"; continue
+                if b2 in ext_pts and b1 not in ext_pts:
+                    attach_snid = f"{nid}__sub_{b1}"; continue
+                sb1, sb2 = f"{nid}__sub_{b1}", f"{nid}__sub_{b2}"
+                if sb1 in id_to_idx and sb2 in id_to_idx:
+                    bt = {"1": Chem.BondType.SINGLE, "2": Chem.BondType.DOUBLE, "3": Chem.BondType.TRIPLE}.get(
+                        sb.attrib.get("Order", "1"), Chem.BondType.SINGLE
+                    )
+                    rw.AddBond(id_to_idx[sb1], id_to_idx[sb2], bt)
+            if attach_snid is None and sub_ids:
+                attach_snid = sub_ids[0]
+            if attach_snid is not None:
+                superatom_ext_map[nid] = attach_snid
+            continue
+
+        node_xy[nid] = (x, y)
+        at_obj = Chem.Atom(el)
+        if "Charge" in n.attrib:
+            try:
+                at_obj.SetFormalCharge(int(n.attrib["Charge"]))
+            except Exception:
+                pass
+        id_to_idx[nid] = rw.AddAtom(at_obj)
+
+    wedges: list[tuple[int, int, str]] = []
+    for b in src_frag.findall("b"):
+        b1 = superatom_ext_map.get(b.attrib["B"], b.attrib["B"])
+        b2 = superatom_ext_map.get(b.attrib["E"], b.attrib["E"])
+        if b1 not in id_to_idx or b2 not in id_to_idx:
+            continue
+        ord_s = b.attrib.get("Order", "1")
+        disp_s = b.attrib.get("Display", "")
+        bt = {"1": Chem.BondType.SINGLE, "2": Chem.BondType.DOUBLE, "3": Chem.BondType.TRIPLE}.get(ord_s, Chem.BondType.SINGLE)
+        if disp_s in ("WedgeEnd", "WedgedHashEnd"):
+            rw.AddBond(id_to_idx[b2], id_to_idx[b1], bt)
+            wedges.append((id_to_idx[b2], id_to_idx[b1], "WedgeBegin" if disp_s == "WedgeEnd" else "WedgedHashBegin"))
+        else:
+            rw.AddBond(id_to_idx[b1], id_to_idx[b2], bt)
+            if disp_s in ("WedgeBegin", "WedgedHashBegin"):
+                wedges.append((id_to_idx[b1], id_to_idx[b2], disp_s))
+
+    m_full = rw.GetMol()
+    Chem.SanitizeMol(m_full)
+    conf = Chem.Conformer(m_full.GetNumAtoms())
+    for nid, aidx in id_to_idx.items():
+        px, py = node_xy[nid]
+        conf.SetAtomPosition(aidx, (float(px), float(-py), 0.0))
+    m_full.AddConformer(conf, assignId=True)
+    for bi, ei, ds in wedges:
+        b_obj = m_full.GetBondBetweenAtoms(bi, ei)
+        if b_obj is not None:
+            if b_obj.GetBeginAtomIdx() == bi:
+                b_obj.SetBondDir(Chem.BondDir.BEGINWEDGE if ds == "WedgeBegin" else Chem.BondDir.BEGINDASH)
+            else:
+                # Reverse bond direction cleanly so wedge originates at the chiral center
+                pass
+    try:
+        Chem.AssignChiralTypesFromBondDirs(m_full, confId=0)
+        Chem.AssignStereochemistry(m_full, cleanIt=True, force=True)
+    except Exception:
+        pass
+
+    # Tag heavy atoms with original CDXML XY before RemoveHs so we can match optional user carbon labels
+    idx_to_nid = {v: k for k, v in id_to_idx.items()}
+    for a in m_full.GetAtoms():
+        if a.GetAtomicNum() != 1 and a.GetIdx() in idx_to_nid:
+            px, py = node_xy[idx_to_nid[a.GetIdx()]]
+            a.SetProp("_cdx_xy", f"{px:.3f},{py:.3f}")
+
+    m_heavy = Chem.RemoveHs(m_full)
+    Chem.AssignStereochemistry(m_heavy, cleanIt=True, force=True)
+
+    # Match optional page-level carbon number text annotations within 11 pt of a heavy atom
+    hint_by_idx: dict[int, str] = {}
+    heavy_xy = {}
+    for a in m_heavy.GetAtoms():
+        if a.HasProp("_cdx_xy"):
+            sx, sy = map(float, a.GetProp("_cdx_xy").split(","))
+            heavy_xy[a.GetIdx()] = (sx, sy)
+            a.ClearProp("_cdx_xy")
+    for t_el in page.findall("t"):
+        if "p" not in t_el.attrib:
+            continue
+        txt = "".join(t_el.itertext()).strip()
+        txt_n = _norm_nmr_lbl(txt)
+        if not txt_n or len(txt_n) > 9 or not re.match(r"^\d+[']?(?:-OCH3|-OH)?$", txt_n):
+            continue
+        tx, ty = map(float, t_el.attrib["p"].split())
+        best_i, best_d = None, 11.0
+        for ai, (hx, hy) in heavy_xy.items():
+            d = math.hypot(tx - hx, ty - hy)
+            if d < best_d:
+                best_d, best_i = d, ai
+        if best_i is not None and best_i not in hint_by_idx:
+            hint_by_idx[best_i] = txt_n
+    return m_heavy, hint_by_idx
+
+
+def cmd_inspect_smiles(
+    smiles: str | None = None,
+    cdxml: str | None = None,
+    mol_path: str | None = None,
+    as_json: bool = False,
+) -> dict:
+    """Zero-guessing heavy-atom topology inspector for building error-free atom_map_to_label from SMILES/CDXML/MOL.
+    Outputs mapped SMILES (:1..:N), formula, IHD, rings, IUPAC CIP stereocenters, and a readable per-atom table.
+    """
+    hints: dict[int, str] = {}
+    src_kind = "smiles"
+    if cdxml:
+        src_kind = f"cdxml:{Path(cdxml).name}"
+        mol_clean, hints = _mol_from_cdxml_with_stereo(Path(cdxml))
+    elif mol_path:
+        src_kind = f"mol:{Path(mol_path).name}"
+        raw = Path(mol_path).read_text(encoding="utf-8", errors="ignore")
+        m_tmp = Chem.MolFromMolBlock(raw, removeHs=True)
+        if m_tmp is None:
+            raise SystemExit(f"ERROR: RDKit failed to parse MOL/SDF file: {mol_path}")
+        mol_clean = m_tmp
+    elif smiles:
+        mol_clean = Chem.MolFromSmiles(smiles)
+        if mol_clean is None:
+            raise SystemExit(f"ERROR: Invalid SMILES: {smiles}")
+        for a in mol_clean.GetAtoms():
+            a.SetAtomMapNum(0)
+    else:
+        raise SystemExit("ERROR: Provide one of --smiles, --cdxml, or --mol.")
+
+    Chem.AssignStereochemistry(mol_clean, cleanIt=True, force=True)
+    cip_map = dict(Chem.FindMolChiralCenters(mol_clean, includeUnassigned=True))
+    canon_smi = Chem.MolToSmiles(mol_clean, isomericSmiles=True)
+    formula = rdMolDescriptors.CalcMolFormula(mol_clean)
+    rings_euler = mol_clean.GetNumBonds() - mol_clean.GetNumAtoms() + len(Chem.GetMolFrags(mol_clean))
+
+    # Compute exact IHD from formula
+    mc = sum(1 for a in mol_clean.GetAtoms() if a.GetAtomicNum() == 6)
+    mn = sum(1 for a in mol_clean.GetAtoms() if a.GetAtomicNum() == 7)
+    mhal = sum(1 for a in mol_clean.GetAtoms() if a.GetAtomicNum() in (9, 17, 35, 53))
+    mh = sum(a.GetTotalNumHs() for a in mol_clean.GetAtoms())
+    ihd = int(round(mc - (mh + mhal) / 2.0 + mn / 2.0 + 1.0))
+
+    ri = mol_clean.GetRingInfo()
+    atom_rings = ri.AtomRings()
+
+    mol_mapped = Chem.Mol(mol_clean)
+    for a in mol_mapped.GetAtoms():
+        a.SetAtomMapNum(a.GetIdx() + 1)
+    mapped_smi = Chem.MolToSmiles(mol_mapped, isomericSmiles=True, canonical=False)
+
+    atoms_info = []
+    for a in mol_clean.GetAtoms():
+        idx = a.GetIdx()
+        mnum = idx + 1
+        sym = a.GetSymbol()
+        nh = a.GetTotalNumHs()
+        ctype = (f"CH{nh}" if nh >= 2 else ("CH" if nh == 1 else "C")) if sym == "C" else (
+            f"{sym}H{nh}" if nh >= 2 else (f"{sym}H" if nh == 1 else sym)
+        )
+        r_sizes = sorted({len(ring) for ring in atom_rings if idx in ring})
+        nbs = a.GetNeighbors()
+        nb_strs = [f"{nb.GetIdx()+1}({nb.GetSymbol()})" for nb in nbs]
+
+        # Human-readable chemical environment tag
+        o_nbs = [nb for nb in nbs if nb.GetAtomicNum() == 8]
+        n_nbs = [nb for nb in nbs if nb.GetAtomicNum() == 7]
+        dbl_o = any(b.GetBondTypeAsDouble() >= 2.0 and b.GetOtherAtom(a).GetAtomicNum() == 8 for b in a.GetBonds())
+        dbl_c = any(b.GetBondTypeAsDouble() >= 2.0 and b.GetOtherAtom(a).GetAtomicNum() == 6 for b in a.GetBonds())
+        if sym == "C":
+            if a.GetIsAromatic():
+                env = "Ar-O" if o_nbs else ("Ar-N" if n_nbs else ("Ar-C" if nh == 0 else "Ar-CH"))
+            elif dbl_o:
+                if nh == 1:
+                    env = "CHO(aldehyde)"
+                elif n_nbs:
+                    env = "C=O(amide/imide)"
+                elif len(o_nbs) >= 2:
+                    env = "C=O(ester/lactone/acid)"
+                else:
+                    env = "C=O(ketone)"
+            elif dbl_c:
+                env = "C=C-O(enol/ether)" if o_nbs else "C=C(alkene)"
+            elif len(o_nbs) >= 2:
+                env = "sp3-O2(acetal/ketal)"
+            elif len(o_nbs) == 1:
+                env = "sp3-OH" if o_nbs[0].GetTotalNumHs() >= 1 else "sp3-O(ether/ester)"
+            elif n_nbs:
+                env = "sp3-N"
+            else:
+                env = "sp3"
+        elif sym == "O":
+            if nh >= 1:
+                env = "OH"
+            elif any(b.GetBondTypeAsDouble() >= 2.0 for b in a.GetBonds()):
+                env = "=O"
+            else:
+                env = "-O-(ether/ester)"
+        elif sym == "N":
+            env = f"N({ctype})"
+        else:
+            env = sym
+
+        rec = {
+            "map": mnum,
+            "elem": sym,
+            "ctype": ctype,
+            "cip": cip_map.get(idx, ""),
+            "env": env,
+            "rings": r_sizes,
+            "neighbors": nb_strs,
+        }
+        if idx in hints:
+            rec["cdxml_hint"] = hints[idx]
+        atoms_info.append(rec)
+
+    payload = {
+        "source": src_kind,
+        "formula": formula,
+        "ihd": ihd,
+        "rings_euler": rings_euler,
+        "heavy_atoms": mol_clean.GetNumAtoms(),
+        "canonical_smiles": canon_smi,
+        "mapped_smiles": mapped_smi,
+        "chiral_centers": {str(k + 1): v for k, v in sorted(cip_map.items())},
+        "atoms": atoms_info,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return payload
+
+    print(f"=== Inspect Structure ({src_kind}) ===")
+    print(f"Formula       : {formula} | IHD={ihd} | Rings={rings_euler} | HeavyAtoms={mol_clean.GetNumAtoms()}")
+    print(f"Chiral (map)  : " + (", ".join(f"{k}:{v}" for k, v in payload["chiral_centers"].items()) or "none"))
+    print(f"Mapped SMILES : {mapped_smi}")
+    print("\n map | elem | ctype | CIP | env                      | rings  | neighbors" + (" | cdxml_hint" if hints else ""))
+    print("-" * (82 + (13 if hints else 0)))
+    for a in atoms_info:
+        rs = ",".join(map(str, a["rings"])) if a["rings"] else "-"
+        nb = ", ".join(a["neighbors"])
+        h_col = f" | {a.get('cdxml_hint', '')}" if hints else ""
+        print(f" {a['map']:3d} | {a['elem']:<4s} | {a['ctype']:<5s} | {a['cip']:<3s} | {a['env']:<24s} | {rs:<6s} | {nb}{h_col}")
+    print("\nTIP: Put 'Mapped SMILES' into spec['smiles'] and map string keys '1'..'N' into spec['atom_map_to_label'], then run 'validate'!")
+    return payload
+
+
+def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
+    """Fast cross-platform environment health check (Python, SciPy HiGHS, RDKit, fonts, uv, PyMOL)."""
+    import importlib.metadata, platform, time
+
+    pkgs = {}
+    for dist_name, mod_name in (
+        ("numpy", "numpy"), ("scipy", "scipy"), ("networkx", "networkx"),
+        ("rdkit", "rdkit"), ("matplotlib", "matplotlib"), ("pillow", "PIL"),
+        ("openpyxl", "openpyxl"), ("python-docx", "docx"), ("python-pptx", "pptx"), ("lxml", "lxml"),
+    ):
+        try:
+            __import__(mod_name)
+            try:
+                pkgs[dist_name] = importlib.metadata.version(dist_name)
+            except Exception:
+                pkgs[dist_name] = "installed"
+        except Exception as e:
+            pkgs[dist_name] = f"MISSING ({e})"
+
+    # Live HiGHS MILP 2-variable sanity check
+    highs_ok, highs_ms, highs_msg = False, 0.0, ""
+    try:
+        from scipy.optimize import Bounds, LinearConstraint, milp
+        t0 = time.perf_counter()
+        r = milp(
+            c=np.array([-1.0, -2.0]),
+            integrality=np.array([1, 1]),
+            bounds=Bounds([0.0, 0.0], [5.0, 5.0]),
+            constraints=LinearConstraint(np.array([[1.0, 1.0]]), -np.inf, [5.0]),
+            options={"presolve": True},
+        )
+        highs_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        highs_ok = bool(r.success)
+        highs_msg = str(r.message)
+    except Exception as e:
+        highs_msg = str(e)
+
+    uv_path = shutil.which("uv")
+    pymol_status = "cached_ok" if _get_cached_pymol_status() is True else (
+        "cached_fallback_only" if _get_cached_pymol_status() is False else "untested"
+    )
+    if check_pymol:
+        try:
+            cmd_p = ([uv_path, "run", "--with", "pymol-open-source-whl>=3.0,<4", "python", "-c", "import pymol; print('PYMOL_OK')"]
+                     if uv_path else [sys.executable, "-c", "import pymol; print('PYMOL_OK')"])
+            rp = subprocess.run(cmd_p, capture_output=True, text=True, timeout=90)
+            ok_p = (rp.returncode == 0 and "PYMOL_OK" in rp.stdout)
+            _set_cached_pymol_status(ok_p, "doctor")
+            pymol_status = "ok" if ok_p else "fallback_pure_python"
+        except Exception as e:
+            pymol_status = f"fallback_pure_python ({e})"
+
+    lsd_exe, outlsd_exe = find_lsd_binaries() if HAS_LSD_CEGAR_ENGINE else (None, None)
+    report = {
+        "cli_version": "1.1.1",
+        "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "python": platform.python_version(),
+        "uv": uv_path or "not_found",
+        "hmbc_milp_engine": HAS_HMBC_MILP_ENGINE,
+        "lsd_cegar_engine": bool(HAS_LSD_CEGAR_ENGINE and lsd_exe),
+        "lsd_exe": str(lsd_exe) if lsd_exe else None,
+        "outlsd_exe": str(outlsd_exe) if outlsd_exe else None,
+        "scipy_highs_ok": highs_ok,
+        "scipy_highs_ms": highs_ms,
+        "sans_font_selected": _SANS_FONT,
+        "pymol_3d": pymol_status,
+        "packages": pkgs,
+    }
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    print("=== NP NMR Suite v1.1.1 Environment Doctor ===")
+    print(f"  OS / Arch       : {report['os']}")
+    print(f"  Python / uv     : {report['python']} | uv={report['uv']}")
+    print(f"  MILP Engine     : {'OK' if HAS_HMBC_MILP_ENGINE else 'MISSING'} | SciPy HiGHS={'OK' if highs_ok else 'FAIL'} ({highs_ms} ms)")
+    if lsd_exe:
+        print(f"  LSD-CEGAR       : OK ({lsd_exe}) [Bidirectional global CASE certification active]")
+    else:
+        print("  LSD-CEGAR       : not installed (optional; graceful fallback to Local Joint MILP)")
+    print(f"  Sans Font       : {_SANS_FONT} (fallback chain active)")
+    print(f"  PyMOL 600-dpi   : {pymol_status} (pure-Python 3D fallback always ready)")
+    miss = [k for k, v in pkgs.items() if str(v).startswith("MISSING")]
+    print(f"  Packages ({len(pkgs)-len(miss)}/{len(pkgs)}) : " + ("ALL OK" if not miss else f"MISSING {miss}"))
+    if not highs_ok or not HAS_HMBC_MILP_ENGINE or miss:
+        raise SystemExit(1)
+
+
+def cmd_export_nmr_bundle(spec: dict, spec_path: Path, out_dir: Path, dpi: int = 300) -> None:
+    """Auto-export SI-ready processed 1D+2D .mnova + clean 1D .txt + 300 dpi PNGs into <out_dir>/NMR/.
+
+    Gracefully skips without failing `run-all` if nmr_source_path is missing, MestReNova is not installed,
+    or MestReNova GUI is currently open.
+    """
+    nmr_src_raw = str(spec.get("nmr_source_path") or "").strip()
+    if not nmr_src_raw:
+        print("[INFO] Skipped NMR/ bundle export (spec.json has no 'nmr_source_path').")
+        return
+    nmr_src = Path(nmr_src_raw)
+    if not nmr_src.is_absolute():
+        cand_rel = (spec_path.parent / nmr_src).resolve()
+        if cand_rel.exists():
+            nmr_src = cand_rel
+    if not nmr_src.exists():
+        print(f"[INFO] Skipped NMR/ bundle export (nmr_source_path not found on disk: {nmr_src_raw}).")
+        return
+
+    bridge_py = SKILL_DIR.parent / "local-nmr-bridge" / "scripts" / "nmr_bridge.py"
+    if not bridge_py.is_file():
+        print("[INFO] Skipped NMR/ bundle export (sibling local-nmr-bridge/scripts/nmr_bridge.py not found).")
+        return
+
+    uv_exe = shutil.which("uv")
+    if not uv_exe:
+        for cand_uv in (
+            Path.home() / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv"),
+            Path.home() / ".cargo" / "bin" / ("uv.exe" if os.name == "nt" else "uv"),
+        ):
+            if cand_uv.is_file():
+                uv_exe = str(cand_uv)
+                break
+
+    nmr_out_dir = out_dir / "NMR"
+    cmd = (
+        [uv_exe, "run", str(bridge_py)] if uv_exe else [sys.executable, str(bridge_py)]
+    ) + [
+        "analyze-1d",
+        str(nmr_src),
+        "--spec", str(spec_path.resolve()),
+        "--out-dir", str(nmr_out_dir),
+        "--file-tag", "NMR",
+        "--png",
+        "--dpi", str(dpi),
+        "--force",
+    ]
+    print(f"Exporting SI-ready 1D+2D NMR bundle to {nmr_out_dir} ...")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
+    except Exception as exc:
+        print(f"[INFO] Skipped NMR/ bundle export ({exc}). Publication figures/tables/Word remain complete.")
+        return
+
+    raw_out = (proc.stdout or "").strip()
+    parsed = None
+    for line in reversed(raw_out.splitlines()):
+        line_s = line.strip()
+        if line_s.startswith("{") and line_s.endswith("}"):
+            try:
+                parsed = json.loads(line_s)
+                break
+            except Exception:
+                pass
+
+    if proc.returncode != 0 or (isinstance(parsed, dict) and parsed.get("status") == "ERROR"):
+        err_msg = (parsed.get("error") if isinstance(parsed, dict) else None) or (proc.stderr or raw_out or "unknown error").strip()
+        if "MNOVA_GUI_RUNNING" in err_msg:
+            print("[INFO] Skipped NMR/ bundle export (MestReNova GUI is currently open; close Mnova and re-run analyze-1d if needed).")
+        elif "MestReNova" in err_msg or "not found" in err_msg.lower():
+            print(f"[INFO] Skipped NMR/ bundle export (MestReNova unavailable on this machine: {err_msg}).")
+        else:
+            print(f"[INFO] Skipped NMR/ bundle export ({err_msg}). Publication figures/tables/Word remain complete.")
+        return
+
+    if isinstance(parsed, dict):
+        saved = parsed.get("saved") or {}
+        n_png = len(saved.get("pngs") or [])
+        n_1d = len(parsed.get("spectra") or [])
+        n_2d = len(parsed.get("spectra_2d") or [])
+        print(
+            f"  [OK] NMR/ bundle ready ({n_1d} 1D + {n_2d} 2D): "
+            f"mnova={Path(saved['mnova']).name if saved.get('mnova') else 'none'}, "
+            f"txt={Path(saved['nmr_txt']).name if saved.get('nmr_txt') else 'none'}, "
+            f"{n_png} PNGs ({parsed.get('png_dpi', dpi)} dpi)"
+        )
+    else:
+        print(f"  [OK] NMR/ bundle exported to {nmr_out_dir}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.1.1 (Bidirectional LSD-CEGAR + Joint MILP + JACS风 & JNP风)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_doc = sub.add_parser("doctor", help="Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health")
+    p_doc.add_argument("--check-pymol", action="store_true", help="Actively test PyMOL wheel availability")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON report")
+
+    p_ins = sub.add_parser("inspect-smiles", help="Extract mapped SMILES (:1..:N), CIP chirality, and heavy-atom topology table from --smiles, --cdxml, or --mol")
+    p_ins.add_argument("--smiles", default=None, help="Isomeric SMILES string")
+    p_ins.add_argument("--cdxml", default=None, help="ChemDraw .cdxml file to extract chiral SMILES and atom topology")
+    p_ins.add_argument("--mol", default=None, help="MOL or SDF file to extract chiral SMILES and atom topology")
+    p_ins.add_argument("--json", action="store_true", help="Output JSON instead of readable table")
+    for name in ("draft-2d", "validate", "build-excel", "build-fig1a", "render-3d", "build-combined", "build-word", "run-all"):
+        p = sub.add_parser(name)
+        p.add_argument("--spec", required=True, help="Path to single-source compound_spec.json")
+        p.add_argument("--out-dir", required=True, help="Output directory")
+        p.add_argument("--style", default="JACS风", help="Style preset: 'JACS风' (default) or 'JNP风'")
+        p.add_argument("--overrides", default=None, help="Optional layout_overrides.json path")
+        if name in ("build-fig1a", "render-3d", "build-combined", "run-all"):
+            p.add_argument("--user-cdxml", default=None, help="User-redrawn ChemDraw .cdxml (locks 2D structure & syncs 2D<->3D alignment)")
+            p.add_argument("--lock-structure", action="store_true", help="Lock all 2D atom & explicit-H coordinates (0.000 pt drift)")
+            p.add_argument("--allow-h-nudge", action="store_true", help="Allow micro-adjusting explicit stereo Hs for extra arrow clearance")
+            p.add_argument("--preserve-user-style", action="store_true", help="In-place XML overlay preserving user's native ChemDraw fonts & line widths (default: apply JACS/JNP style)")
+            p.add_argument("--hmbc-mode", choices=("auto_aesthetic", "auto_compact", "fixed_manual"), default=None,
+                           help="HMBC selection mode: 'auto_aesthetic' (default Sol 2), 'auto_compact' (Sol 1), or 'fixed_manual'")
+            p.add_argument("--cegar", choices=("auto", "on", "off"), default="auto",
+                           help="Bidirectional LSD-CEGAR global CASE certification: 'auto' (default: enabled if LSD 3.5.3 found, else Local MILP), 'on', or 'off'")
+            p.add_argument("--no-cegar", action="store_true", help="Shortcut for --cegar off (skip LSD global certification for faster preview)")
+            p.add_argument("--legacy-fig1a", action="store_true", help="Use legacy heuristic Fig 1A router instead of Joint MILP")
+        if name in ("render-3d", "run-all"):
+            p.add_argument("--no-pymol", action="store_true", help="Force pure-Python 3D fallback renderer")
+            p.add_argument("--fast-3d", action="store_true", help="Low-spec PC fast preview mode (12 conformers + 300 dpi 3D; HMBC MILP stays 100% lossless exact)")
+        if name in ("build-word", "run-all"):
+            p.add_argument("--track-blue", action="store_true", help="Color drafted/revised text in #0000FF blue")
+            p.add_argument("--table-layout", choices=("auto", "double", "single"), default="auto",
+                           help="Word Table 1 layout: 'auto' (7-col side-by-side if >16 rows, else 3-col), 'double', or 'single'")
+            p.add_argument("--word-out", default=None, help="Optional custom output path for .docx (e.g. versioned _v2.docx)")
+        if name == "run-all":
+            p.add_argument("--no-nmr-export", action="store_true", help="Skip auto-exporting SI 1D+2D .mnova / .txt / PNG bundle into <out-dir>/NMR/")
+            p.add_argument("--nmr-dpi", type=int, default=300, help="PNG DPI for auto-exported SI 1D+2D spectra in NMR/ (default: 300)")
+
+    p_ser = sub.add_parser("build-series-tables", help="Build JNP multi-compound / known-compound 13C & 1H comparison tables (Word + Excel)")
+    p_ser.add_argument("--series-spec", default=None, help="Lightweight series_spec.json path")
+    p_ser.add_argument("--specs", nargs="+", default=None, help="Two or more single-compound *_spec.json paths")
+    p_ser.add_argument("--out-dir", required=True, help="Output directory")
+    p_ser.add_argument("--which", choices=("both", "13c", "1h"), default="both")
+    p_ser.add_argument("--table-num-1h", type=int, default=1)
+    p_ser.add_argument("--table-num-13c", type=int, default=2)
+    p_ser.add_argument("--series-id", default=None, help="Optional output file prefix")
+    p_ser.add_argument("--track-blue", action="store_true", help="Color drafted/revised table values in #0000FF blue")
+    p_ser.add_argument("--word-out", default=None, help="Optional custom output path for .docx")
+    p_ser.add_argument("--excel-out", default=None, help="Optional custom output path for .xlsx")
+
+    p_str = sub.add_parser("build-structure", help="Build clean ACS Document 1996 plain 2D structure (.cdxml + .png) fallback without ChemDraw")
+    p_str.add_argument("--smiles", default=None, help="Isomeric SMILES string")
+    p_str.add_argument("--compound-id", default="1", help="Bold label below structure")
+    p_str.add_argument("--spec", default=None, help="Optional compound_spec.json providing smiles and compound_id")
+    p_str.add_argument("--out-dir", required=True, help="Output directory")
+
+    args = ap.parse_args()
+    if args.cmd == "doctor":
+        cmd_doctor(check_pymol=args.check_pymol, as_json=args.json)
+        return
+    if args.cmd == "inspect-smiles":
+        cmd_inspect_smiles(smiles=args.smiles, cdxml=args.cdxml, mol_path=args.mol, as_json=args.json)
+        return
+    out_dir = Path(args.out_dir).resolve()
+
+    if args.cmd == "build-structure":
+        sp_d = json.loads(Path(args.spec).read_text(encoding="utf-8")) if args.spec else None
+        smi = args.smiles or (sp_d.get("smiles") if sp_d else None)
+        cid = args.compound_id if args.smiles else (sp_d.get("compound_id", args.compound_id) if sp_d else args.compound_id)
+        if not smi:
+            raise SystemExit("ERROR: Provide --smiles or --spec containing 'smiles'.")
+        cmd_build_structure(smi, str(cid), out_dir, spec=sp_d)
+        return
+
+    if args.cmd == "build-series-tables":
+        if not args.series_spec and not args.specs:
+            raise SystemExit("ERROR: Provide --series-spec JSON or --specs spec1.json spec2.json ...")
+        ser_data = json.loads(Path(args.series_spec).read_text(encoding="utf-8")) if args.series_spec else None
+        singles = [json.loads(Path(sp).read_text(encoding="utf-8")) for sp in (args.specs or [])] if args.specs else None
+        cmd_build_series_tables(
+            ser_data, singles, out_dir,
+            which=args.which, table_num_1h=args.table_num_1h, table_num_13c=args.table_num_13c,
+            series_id_override=args.series_id, track_blue=args.track_blue,
+            word_out=args.word_out, excel_out=args.excel_out,
+        )
+        return
+
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    style_name, preset = load_preset(args.style)
+    overrides = load_overrides(args.overrides)
+
+    # Apply Stage-2 User-Redrawn CDXML CLI hooks (applies to Fig1A AND downstream 3D Kabsch alignment!)
+    user_cdx = getattr(args, "user_cdxml", None)
+    if user_cdx:
+        spec["structure_2d_cdxml"] = str(Path(user_cdx).resolve())
+        spec["lock_2d_cdxml"] = True
+    lock_arg = True if (getattr(args, "lock_structure", False) or bool(user_cdx)) else None
+    pres_arg = True if getattr(args, "preserve_user_style", False) else None
+    hmbc_mode_arg = getattr(args, "hmbc_mode", None)
+    cegar_arg = "off" if getattr(args, "no_cegar", False) else getattr(args, "cegar", "auto")
+    allow_h_arg = bool(getattr(args, "allow_h_nudge", False))
+    legacy_arg = bool(getattr(args, "legacy_fig1a", False))
+
+    if args.cmd == "draft-2d":
+        cmd_draft_2d(spec, out_dir)
+    elif args.cmd == "validate":
+        cmd_validate(spec, out_dir, strict_exit=True)
+    elif args.cmd == "build-excel":
+        cmd_build_excel(spec, out_dir, style_name, preset)
+    elif args.cmd == "build-fig1a":
+        cmd_build_fig1a(
+            spec, out_dir, style_name, preset, overrides,
+            hmbc_mode=hmbc_mode_arg, lock_structure=lock_arg,
+            preserve_user_style=pres_arg, allow_h_nudge=allow_h_arg, legacy_fig1a=legacy_arg,
+            cegar=cegar_arg,
+        )
+    elif args.cmd == "render-3d":
+        cmd_render_3d(spec, out_dir, style_name, preset, overrides, no_pymol=args.no_pymol, fast_3d=args.fast_3d)
+    elif args.cmd == "build-combined":
+        cmd_build_combined(spec, out_dir, style_name, preset, overrides)
+    elif args.cmd == "build-word":
+        cmd_build_word(spec, out_dir, style_name, preset, track_blue=args.track_blue,
+                       table_layout=args.table_layout, word_out=args.word_out)
+    elif args.cmd == "run-all":
+        cmd_validate(spec, out_dir, strict_exit=True)
+        # Always deliver standalone full-stereo plain structure (.cdxml + .png) alongside COSY/HMBC elucidation figure
+        cmd_export_plain_structure(spec, out_dir)
+        # Run Fig 1A before Excel/Word so MILP/CEGAR-selected key HMBCs sync automatically into Excel 2D Audit & Word prose!
+        cmd_build_fig1a(
+            spec, out_dir, style_name, preset, overrides,
+            hmbc_mode=hmbc_mode_arg, lock_structure=lock_arg,
+            preserve_user_style=pres_arg, allow_h_nudge=allow_h_arg, legacy_fig1a=legacy_arg,
+            cegar=cegar_arg,
+        )
+        cmd_build_excel(spec, out_dir, style_name, preset)
+        cmd_render_3d(spec, out_dir, style_name, preset, overrides, no_pymol=args.no_pymol, fast_3d=args.fast_3d)
+        cmd_build_combined(spec, out_dir, style_name, preset, overrides)
+        cmd_build_word(spec, out_dir, style_name, preset, track_blue=args.track_blue,
+                       table_layout=args.table_layout, word_out=args.word_out)
+        if not getattr(args, "no_nmr_export", False):
+            cmd_export_nmr_bundle(spec, Path(args.spec), out_dir, dpi=getattr(args, "nmr_dpi", 300))
+
+
+if __name__ == "__main__":
+    main()
