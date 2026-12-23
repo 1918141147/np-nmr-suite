@@ -1,4 +1,4 @@
-# NP NMR Suite (`v1.1.1`)
+# NP NMR Suite (`v1.1.2`)
 
 <p align="center">
   <strong>End-to-End Natural Product 1D/2D NMR Elucidation, Bidirectional LSD-CEGAR CASE Certification, Publication-Clean SI 1D/2D Export & Minimal-Crossing Figure/Table Curation Suite</strong>
@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.1.1-blue" alt="Release v1.1.1" />
+  <img src="https://img.shields.io/badge/release-v1.1.2-blue" alt="Release v1.1.2" />
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" />
   <img src="https://img.shields.io/badge/python-zero--setup%20via%20uv-orange" alt="Zero-setup Python via uv" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Cross-platform" />
@@ -40,18 +40,18 @@ Generated directly by **NP NMR Suite** via the **Bidirectional LSD-CEGAR + Joint
 
 ## Why NP NMR Suite?
 
-Most AI-assisted NMR workflows fail in three places: burning massive image tokens on raw spectra, producing tangled or spectroscopically insufficient HMBC figures, or breaking across different laptops and Python environments. **NP NMR Suite `v1.1.1`** solves the entire pipeline from raw FID/Mnova to editable journal deliverables and clean SI spectra:
+Most AI-assisted NMR workflows fail in three places: burning massive image tokens on raw spectra, producing tangled or spectroscopically insufficient HMBC figures, or breaking across different laptops and Python environments. **NP NMR Suite `v1.1.2`** solves the entire pipeline from raw FID/Mnova to editable journal deliverables and clean SI spectra:
 
-1. **Dual-Engine 1D/2D NMR Reader & Publication-Clean SI Exporter (`local-nmr-bridge v1.7.7`)**:
+1. **Dual-Engine 1D/2D NMR Reader & Publication-Clean SI Exporter (`local-nmr-bridge v1.8.0`)**:
    - **MestReNova (`.mnova`, optional)**: Headless CLI reads 2D real matrices directly **even when `0` 2D peaks are stored**, preserving signed NOESY phase while keeping source `.mnova` files **100% byte-for-byte read-only**.
    - **Bruker Raw/Processed Folders (pure Python, zero Mnova needed)**: Supports `pdata/1/1r`, `2rr`, and raw `fid`/`ser` FFT + **NUS-IST** 2D reconstruction & phase-sensitive States-TPPI NOESY.
    - **Automatic SI 1D + 2D Bundle (`analyze-1d`, auto-invoked into `<OUT_DIR>/NMR/` by `run-all`)**:
-     - Auto-removes DEPT-only and redundant stacked `13C+DEPT` pages by default (`--include-dept` to keep);
-     - **¹H**: rigid first-order multiplet cores (never slices doublets/methyls in half), broad exchangeable `OH`/`NH` (`br s`) anti-bridging, aliphatic grease & water-side tight guards, auto-skip of giant water-buried brackets, downfield `9–15 ppm` NH/OH anti-clipping (DMSO-d₆ ready), Style-1 multiplet peak filtering strictly inside active compound brackets (TMS-safe + `≤4`-apex complex-multiplet cap), dilute-sample vertical zoom (`~72%` height against giant HOD/solvent), and optional `integral_overrides_1h` in `spec.json`;
-     - **¹³C**: automatic `Metabonomics` auto-phasing on raw Bruker `fid` imports, adaptive dilute-sample GSD sensitivity rescue (`NoiseFactor=3.0` + `spec.real()` zoom fallback so trace samples never flatten), flat `Whittaker` baseline preserving authentic native trace texture, spec-guided 1-to-1 carbon claiming with false-`Impurity` rescue (auto-collapses symmetric equivalent carbons, keeps resolved `0.02 ppm` non-equivalent doublets, zero extra impurity labels), and single center solvent peak labeling (`77.2 CDCl3` / `39.5 DMSO` / `49.0 MeOD`);
-     - **Smart referencing & 2D cleanup**: preserves user manual solvent/TMS calibration without duplicating manual solvent labels; applies `Whittaker` baseline only to phase-sensitive 2D (`HSQC`/`NOESY`/`ROESY`/`TOCSY`, never magnitude `COSY`/`HMBC`) and `Regions2D` auto-phase on raw Bruker HSQC; normalizes oversized/crushed 2D contours (`lineWidth 0.65`, `scaling 1.38`), links cleaned external 1D ¹H/¹³C traces onto 2D axes (eliminating noisy internal projections), frames HSQC F1 tightly to protonated carbons, and exports new versioned `*_NMR_v1.mnova` + clean 1D `*_NMR_v1.txt` + 300-dpi cropped 1D & 2D PNGs.
+     - Auto-removes DEPT-only, redundant stacked `13C+DEPT` pages (`--include-dept` to keep), AND duplicate same-nucleus 1D/2D pages (`--keep-duplicates` to keep);
+     - **¹H**: rigid first-order multiplet cores (never slices doublets/methyls in half), broad exchangeable `OH`/`NH` (`br s`) anti-bridging, aliphatic grease & water-side tight guards, auto-skip of giant water-buried brackets, downfield `9–15 ppm` NH/OH anti-clipping (DMSO-d₆ ready), Style-1 multiplet peak filtering strictly inside active compound brackets (TMS-safe + `≤4`-apex complex-multiplet cap), dilute-sample vertical zoom (`~70%` height with `-14%` bottom breathing room so integral labels never touch the baseline), and optional `integral_overrides_1h` in `spec.json`;
+     - **¹³C**: automatic `Metabonomics` auto-phasing on raw Bruker `fid` imports, multiplet-aware `±3.0 ppm` solvent center detection with exact 3-arg `Ref.Shift` + post-process verification (immune to large unreferenced shifts and isolated protic solvent impurities), empty-`BC.algorithm` + post-process `Whittaker` baseline guard (eliminating U-shaped baseline bowls on re-processed `.mnova` files), adaptive dilute-sample GSD sensitivity rescue + strict `≥4.0σ` real-matrix apex rescue (captures real carbons dwarfed by strong impurities without ever fabricating `<4σ` noise), spec-guided carbon claiming with `¹³C–¹⁹F`/`¹³C–³¹P` resolved doublet-arm support (`≥0.06 ppm`), spec-informed horizontal framing (never clips downfield carbonyls or HMBC F1), zero-wipeout fallback guard, and single center solvent peak labeling (`77.2 CDCl3` / `39.5 DMSO` / `49.0 MeOD`);
+     - **Smart referencing & 2D cleanup**: preserves user manual solvent/TMS calibration without duplicating manual solvent labels; synchronizes unreferenced 2D `F1`/`F2` axes with the exact 1D referencing shift so 2D cross-peaks align 100% with linked external 1D traces; applies `Whittaker` baseline only to phase-sensitive 2D (`HSQC`/`NOESY`/`ROESY`/`TOCSY`, never magnitude `COSY`/`HMBC`) and `Regions2D` auto-phase on raw Bruker HSQC; normalizes oversized/crushed 2D contours (`lineWidth 0.65`, `scaling 1.38`), frames HSQC F1 tightly to protonated carbons, and exports new versioned `*_NMR_v1.mnova` + clean 1D `*_NMR_v1.txt` + 300-dpi cropped 1D & 2D PNGs with live `¹³C` coverage audit reporting.
      - *(Tip for MestReNova users: close any open desktop MestReNova window before running `NMR/` SI export; if MestReNova is not installed or busy, `run-all` gracefully skips `NMR/` without affecting any other deliverable.)*
-2. **Bidirectional LSD-CEGAR Global CASE Certification + Joint MILP Layout Engine (`nmr-pub-curator v1.1.1`)**:
+2. **Bidirectional LSD-CEGAR Global CASE Certification + Joint MILP Layout Engine (`nmr-pub-curator v1.1.2`)**:
    - Feeds **all observed HMBC correlations** (`rows[*].hmbc_all`) into a single exact Mixed-Integer Linear Program (`SciPy HiGHS`, `~1.1` CPU cores) that **jointly optimizes** edge selection, curved Bezier routing, SAT arrowhead clearance, carbon-number placement, formal charges (`[O+]`/`[N+]`), reversed wedges, and explicit-H/`NH₂` takeoff.
    - **Optional Bidirectional LSD-CEGAR (`--cegar auto`)**: When official **LSD 3.5.3** is installed (see [Optional LSD 3.5.3 Setup](#optional-enabling-bidirectional-lsd-cegar-lsd-353-setup) below), automatically verifies exact constitutional-isomer equivalence between the compact drawn HMBC subset and the full experimental table, and logs any proton-deficient blind-zone skeletal bonds into the Word review appendix. **When LSD is not installed, `run-all` seamlessly falls back to Local Joint MILP with zero errors.**
    - **Stage-2 Human-in-the-Loop Lock (`draft-2d` → `--user-cdxml`)**: Export a 2D draft to refine in ChemDraw, lock your hand-drawn coordinates with **`0.000 pt` drift** (optionally `--preserve-user-style` for native XML overlay), and automatically Kabsch-align the 3D PyMOL camera to match your 2D orientation.
@@ -75,7 +75,7 @@ Most AI-assisted NMR workflows fail in three places: burning massive image token
 
 ### Option A: One-Click Install for Antigravity (Recommended)
 
-Download [`np-nmr-suite-v1.1.1.zip`](https://github.com/1918141147/np-nmr-suite/releases/latest) (or clone this repo), extract it, and run:
+Download [`np-nmr-suite-v1.1.2.zip`](https://github.com/1918141147/np-nmr-suite/releases/latest) (or clone this repo), extract it, and run:
 
 - **Windows**: Double-click **`一键安装插件.bat`** (auto-copies plugin to `%USERPROFILE%\.gemini\config\plugins\np-nmr-suite`, preserves any existing `tools/lsd/` on upgrades, checks/installs `uv`, optionally uses Tsinghua PyPI mirror, runs both `doctor` checks + Menthol MILP test + PyMOL 600-dpi pre-warming, and auto-detects MestReNova).
 - **macOS / Linux**:
@@ -182,15 +182,16 @@ np-nmr-suite/
 ├── 一键安装插件.bat                        # Windows one-click installer (Latest)
 ├── install_windows.ps1                    # Windows PowerShell installer (UTF-8 BOM)
 ├── install_macos_linux.sh                 # macOS / Linux installer (LF)
-├── np-nmr-suite/                          # Latest (v1.1.1) self-contained plugin
+├── np-nmr-suite/                          # Latest (v1.1.2) self-contained plugin
 │   ├── plugin.json
 │   ├── standalone/3D_NOESY_Studio_Standalone.html
 │   └── skills/
-│       ├── local-nmr-bridge/              # Dual-engine Mnova + pure-Python Bruker NUS 2D + SI 1D/2D (v1.7.7)
+│       ├── local-nmr-bridge/              # Dual-engine Mnova + pure-Python Bruker NUS 2D + SI 1D/2D (v1.8.0)
 │       └── nmr-pub-curator/               # LSD-CEGAR + Joint MILP + inspect-smiles + 5-layer validate + PyMOL 3D
 ├── 1.0/                                   # Immutable frozen snapshot of v1.0.0
 ├── 1.1/                                   # Immutable frozen snapshot of v1.1.0
-└── 1.1.1/                                 # Immutable frozen snapshot of v1.1.1
+├── 1.1.1/                                 # Immutable frozen snapshot of v1.1.1
+└── 1.1.2/                                 # Immutable frozen snapshot of v1.1.2
 ```
 
 ---

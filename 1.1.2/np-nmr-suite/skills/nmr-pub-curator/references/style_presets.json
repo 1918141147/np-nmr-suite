@@ -1,0 +1,130 @@
+{
+  "JACS风": {
+    "display_name": "JACS风 (Li Jie Group / Top-Journal Style)",
+    "aliases": ["jacs", "JACS", "lijie-jacs", "JACS风"],
+    "panel_a": {
+      "bond_length_pt": 14.4,
+      "line_width_pt": 0.68,
+      "bold_width_pt": 1.85,
+      "cosy_color": "#009E73",
+      "hmbc_color": "#D62728",
+      "hmbc_line_width_pt": 0.43,
+      "hmbc_head_size": 295,
+      "heteroatom_bold": true,
+      "heteroatom_size_pt": 9.8,
+      "explicit_h_size_pt": 8.2,
+      "carbon_num_color": "#444444",
+      "carbon_num_size_pt": 5.8,
+      "ring_label_color": "#BDBDBD",
+      "ring_label_size_pt": 9.5,
+      "show_ring_labels": true,
+      "caption_cosy_desc": "bold teal-green bonds",
+      "caption_hmbc_desc": "red arrows"
+    },
+    "panel_b": {
+      "pymol_colors": {
+        "C": [0.651, 0.651, 0.651],
+        "O": [0.902, 0.224, 0.275],
+        "N": [0.114, 0.208, 0.341],
+        "Br": [0.545, 0.271, 0.075],
+        "Cl": [0.180, 0.620, 0.280],
+        "F": [0.560, 0.880, 0.310],
+        "S": [0.880, 0.720, 0.140],
+        "P": [0.950, 0.500, 0.100],
+        "H": [1.000, 1.000, 1.000]
+      },
+      "stick_radius": 0.115,
+      "sphere_scale": 0.185,
+      "noesy_styles": {
+        "beta": {
+          "color": "#D62728",
+          "mpl_ls": "-",
+          "ppt_dash": "solid",
+          "legend": "NOESY (β-face)",
+          "caption": "solid brick-red double-headed arrows, β-face"
+        },
+        "alpha": {
+          "color": "#1F77B4",
+          "mpl_ls": [3.8, 2.2],
+          "ppt_dash": "dash",
+          "legend": "NOESY (α-face)",
+          "caption": "dashed sapphire-blue double-headed arrows, α-face"
+        },
+        "interdomain": {
+          "color": "#E67E22",
+          "mpl_ls": [4.8, 1.8, 1.2, 1.6, 1.2, 1.8],
+          "ppt_dash": "sysDashDotDot",
+          "legend": "NOESY (Interdomain)",
+          "caption": "dash-dot-dot orange double-headed arrows, interdomain / bridge"
+        }
+      },
+      "label_font_pt": 6.5,
+      "label_color": "#1A1A1A",
+      "arrow_lw_pt": 0.84
+    }
+  },
+  "JNP风": {
+    "display_name": "JNP风 (Classic Journal of Natural Products Style)",
+    "aliases": ["jnp", "JNP", "jnp-classic", "JNP风"],
+    "panel_a": {
+      "bond_length_pt": 14.4,
+      "line_width_pt": 0.68,
+      "bold_width_pt": 1.85,
+      "cosy_color": "#000000",
+      "hmbc_color": "#0047E0",
+      "hmbc_line_width_pt": 0.45,
+      "hmbc_head_size": 315,
+      "heteroatom_bold": false,
+      "heteroatom_size_pt": 9.8,
+      "explicit_h_size_pt": 8.2,
+      "carbon_num_color": "#444444",
+      "carbon_num_size_pt": 5.8,
+      "ring_label_color": "#BDBDBD",
+      "ring_label_size_pt": 9.0,
+      "show_ring_labels": false,
+      "caption_cosy_desc": "bold black bonds",
+      "caption_hmbc_desc": "blue arrows"
+    },
+    "panel_b": {
+      "pymol_colors": {
+        "C": [0.651, 0.651, 0.651],
+        "O": [0.880, 0.160, 0.160],
+        "N": [0.160, 0.340, 0.840],
+        "Br": [0.600, 0.250, 0.080],
+        "Cl": [0.180, 0.620, 0.280],
+        "F": [0.560, 0.880, 0.310],
+        "S": [0.880, 0.720, 0.140],
+        "P": [0.950, 0.500, 0.100],
+        "H": [1.000, 1.000, 1.000]
+      },
+      "stick_radius": 0.115,
+      "sphere_scale": 0.185,
+      "noesy_styles": {
+        "beta": {
+          "color": "#9E1FA8",
+          "mpl_ls": "-",
+          "ppt_dash": "solid",
+          "legend": "NOESY (β-face)",
+          "caption": "solid purple double-headed arrows, β-face"
+        },
+        "alpha": {
+          "color": "#9E1FA8",
+          "mpl_ls": [3.8, 2.2],
+          "ppt_dash": "dash",
+          "legend": "NOESY (α-face)",
+          "caption": "dashed purple double-headed arrows, α-face"
+        },
+        "interdomain": {
+          "color": "#C2185B",
+          "mpl_ls": [4.8, 1.8, 1.2, 1.6, 1.2, 1.8],
+          "ppt_dash": "sysDashDotDot",
+          "legend": "NOESY (Interdomain)",
+          "caption": "dash-dot-dot magenta double-headed arrows, interdomain / bridge"
+        }
+      },
+      "label_font_pt": 6.5,
+      "label_color": "#1A1A1A",
+      "arrow_lw_pt": 0.84
+    }
+  }
+}

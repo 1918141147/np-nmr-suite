@@ -1,7 +1,7 @@
 ---
 name: nmr-pub-curator
 description: >-
-  Publication-grade 2D NMR data curation and figure generation workflow (v1.1.1) for
+  Publication-grade 2D NMR data curation and figure generation workflow (v1.1.2) for
   natural products and organic small molecules. Powered by Bidirectional LSD-CEGAR
   global CASE certification (auto-enabled when LSD 3.5.3 is installed, with seamless
   fallback to Local Joint MILP) and minimal-crossing HMBC selection & layout (3x
@@ -14,7 +14,7 @@ description: >-
   presets.
 ---
 
-# NP NMR Publication Curator (`nmr-pub-curator`, v1.1.1)
+# NP NMR Publication Curator (`nmr-pub-curator`, v1.1.2)
 
 Single-source publication CLI (`scripts/nmr_pub_cli.py`, zero system Python required via `uv run` with version-pinned dependencies) powered by the **Bidirectional LSD-CEGAR + Joint MILP HMBC Layout Engine (`scripts/hmbc_layout_engine/`)** (auto-runs global LSD 3.5.3 isomer equivalence certification whenever `lsd` is installed via `LSD_BIN_DIR` or `PATH`, and gracefully falls back to Local Joint MILP with zero error when LSD is absent), producing 100%-synced **Full-Stereo Plain Structure (`<id>_Structure.cdxml/.png`) + Excel Table 1 + ACS 1996 minimal-crossing COSY/HMBC `.cdxml` + PyMOL 600-dpi 3D NOESY `.pdf`/`.png` + Editable `.pptx` + Offline `3D_NOESY_Studio.html` + Journal `.docx` (with CASE/CEGAR & blind-zone review notes)** (all intermediates tucked in `_build/`). Default style: **`JACS风`** (optional **`JNP风`**); default HMBC mode: **`auto_aesthetic`** (minimal-crossing + 100% structural pinning from full `rows[*].hmbc_all`).
 

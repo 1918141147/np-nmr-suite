@@ -13,7 +13,7 @@
 #     "lxml>=4.9,<6",
 # ]
 # ///
-"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.1.1).
+"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.1.2).
 
 Subcommands:
     doctor          Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health
@@ -4827,7 +4827,7 @@ def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
 
     lsd_exe, outlsd_exe = find_lsd_binaries() if HAS_LSD_CEGAR_ENGINE else (None, None)
     report = {
-        "cli_version": "1.1.1",
+        "cli_version": "1.1.2",
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "python": platform.python_version(),
         "uv": uv_path or "not_found",
@@ -4844,7 +4844,7 @@ def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
-    print("=== NP NMR Suite v1.1.1 Environment Doctor ===")
+    print("=== NP NMR Suite v1.1.2 Environment Doctor ===")
     print(f"  OS / Arch       : {report['os']}")
     print(f"  Python / uv     : {report['python']} | uv={report['uv']}")
     print(f"  MILP Engine     : {'OK' if HAS_HMBC_MILP_ENGINE else 'MISSING'} | SciPy HiGHS={'OK' if highs_ok else 'FAIL'} ({highs_ms} ms)")
@@ -4938,20 +4938,41 @@ def cmd_export_nmr_bundle(spec: dict, spec_path: Path, out_dir: Path, dpi: int =
     if isinstance(parsed, dict):
         saved = parsed.get("saved") or {}
         n_png = len(saved.get("pngs") or [])
-        n_1d = len(parsed.get("spectra") or [])
+        spectra_1d = parsed.get("spectra") or []
+        n_1d = len(spectra_1d)
         n_2d = len(parsed.get("spectra_2d") or [])
+        extra_notes: list[str] = []
+        warns: list[str] = []
+        if parsed.get("removed_duplicate_pages"):
+            extra_notes.append(f"dedup=-{parsed['removed_duplicate_pages']}p")
+        for sp in spectra_1d:
+            if sp.get("nuc") == "13C":
+                if sp.get("ref_shift_applied_ppm") is not None:
+                    extra_notes.append(f"13C_ref={sp['ref_shift_applied_ppm']:+.2f}ppm")
+                aud = sp.get("carbon_spec_audit")
+                if isinstance(aud, dict) and aud.get("expected_signals"):
+                    m_sig, e_sig = aud.get("matched_signals", 0), aud.get("expected_signals", 0)
+                    extra_notes.append(f"13C={m_sig}/{e_sig}")
+                    if e_sig >= 4 and m_sig < e_sig * 0.60:
+                        miss_pos = [str(x.get("pos", "?")) for x in (aud.get("missing") or [])[:8]]
+                        warns.append(f"13C spec coverage low ({m_sig}/{e_sig}; missing: {', '.join(miss_pos)})")
+                if sp.get("spec_13c_warning"):
+                    warns.append(str(sp["spec_13c_warning"]))
+        suffix = f" | {', '.join(extra_notes)}" if extra_notes else ""
         print(
             f"  [OK] NMR/ bundle ready ({n_1d} 1D + {n_2d} 2D): "
             f"mnova={Path(saved['mnova']).name if saved.get('mnova') else 'none'}, "
             f"txt={Path(saved['nmr_txt']).name if saved.get('nmr_txt') else 'none'}, "
-            f"{n_png} PNGs ({parsed.get('png_dpi', dpi)} dpi)"
+            f"{n_png} PNGs ({parsed.get('png_dpi', dpi)} dpi){suffix}"
         )
+        for w in warns:
+            print(f"  [WARN] NMR/ audit: {w}")
     else:
         print(f"  [OK] NMR/ bundle exported to {nmr_out_dir}")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.1.1 (Bidirectional LSD-CEGAR + Joint MILP + JACS风 & JNP风)")
+    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.1.2 (Bidirectional LSD-CEGAR + Joint MILP + JACS风 & JNP风)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_doc = sub.add_parser("doctor", help="Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health")
     p_doc.add_argument("--check-pymol", action="store_true", help="Actively test PyMOL wheel availability")

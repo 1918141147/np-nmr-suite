@@ -1,4 +1,4 @@
-# NP NMR Suite（`v1.1.1`）— 天然产物 NMR 零配置科研套件
+# NP NMR Suite（`v1.1.2`）— 天然产物 NMR 零配置科研套件
 
 <p align="center">
   <strong>免系统 Python · 跨电脑开箱即用 · 1D/2D 核磁双引擎解谱 + 双向 LSD-CEGAR 全局认证 + SI 1D/2D 自动出图 + 联合 MILP 最少交叉发表级 9 件套</strong>
@@ -34,16 +34,16 @@
 1. **零配置跨电脑开箱即用（免装 Python / Conda / PyMOL / ChemDraw / Office）**：
    - 全套脚本内置版本区间锁定的 PEP 0723 依赖头，通过 [`uv`](https://docs.astral.sh/uv/) 自动托管独立 Python 3.12 环境；支持 **Windows / macOS / Linux**，兼容 **Antigravity / DSH Next / Claude Code / Codex / Cursor**。
    - **低配轻薄本友好**：MILP 求解仅占 `~1.1` CPU 核、峰值内存 `< 500 MB`，老电脑另支持 `--fast-3d` 快速预览模式；内置 Layer 0 本地缓存 PyMOL 600 dpi 直调通道（免疫宿主不同 `uv` 版本与沙盒离线限制）及纯 Python 3D 自动兜底。
-2. **双引擎 1D/2D 核磁解谱 + 发表级 SI 1D/2D 一键整理（`local-nmr-bridge v1.7.7`）**：
+2. **双引擎 1D/2D 核磁解谱 + 发表级 SI 1D/2D 一键整理（`local-nmr-bridge v1.8.0`）**：
    - **MestReNova（可选）**：自动发现本机 Mnova 12/14/15+，无头模式可穿透“未手工标 2D 峰（0 stored peaks）”的谱图直接读实矩阵与相敏 NOESY，**源 `.mnova` 严格只读零覆写**。
    - **纯 Python Bruker 引擎（无需装 Mnova）**：支持 `1r`/`2rr` 及原始 `fid`/`ser` FFT + **NUS-IST** 2D 重建与相敏 States-TPPI NOESY。
    - **随 `run-all` 自动导出 `NMR/` 完整 SI 1D+2D 谱包（`analyze-1d`）**：
-     - 默认自动剔除纯 DEPT 与冗余 `13C+DEPT` 堆叠页（传 `--include-dept` 可保留）；
-     - **¹H**：一阶刚性多重峰包络（绝不劈半甲基/双峰）、宽活泼氢（`OH`/`NH`）防桥接、脂肪族油脂/水峰紧框护栏、巨型水峰自动跳过、低场 `9–15 ppm` 活泼氢防裁边（完美适配 DMSO-d₆）、仅在有效积分框内保留真实裂分峰标（排除 TMS 干扰 + 复杂多重峰 `≤4` 峰标限流）、稀样面对巨水峰自动放大至 `~72%` 高度，支持在 `spec.json` 通过 `integral_overrides_1h` 精准锁边；
-     - **¹³C**：原始 Bruker `fid` 自动施加 `Metabonomics` 定相（解决宽谱宽 DMSO/CDCl₃ 碳谱倒相）、稀样 GSD 灵敏度自适应挽救（`NoiseFactor=3.0` + `spec.real()` 纵轴兜底，彻底杜绝微量样品碳谱被压成平线）、`Whittaker` 平基线并保留真实原谱质感、归属 1:1 精准认领并挽救误判杂质峰（自动合并对称等价碳、保留 `0.02 ppm` 紧邻非等价双峰、零杂质多标）、仅标单根溶剂中心峰（如 `77.2 CDCl3`、`39.5 DMSO`、`49.0 MeOD`）；
-     - **智能定标与 2D 净化**：原谱已手动定标溶剂/TMS 则免重定标且不重复叠加双溶剂标签；相敏 2D（HSQC/NOESY/ROESY/TOCSY）缺基线自动施加 `Whittaker` 消 `t1` 竖纹，绝对值 COSY/HMBC 严禁做多项式基线防波浪假象；原始 Bruker HSQC 自动 `Regions2D` 调相；自动规整异常粗大/挤压的 2D 等高线（`lineWidth 0.65 / scaling 1.38`）、挂接干净外置 1D 氢/碳投影替代高噪内部投影、HSQC F1 自动紧框至质子化碳区间；一次性输出新版 `*_NMR_v1.mnova` + 纯 1D `*_NMR_v1.txt` + 全部 1D/2D 的 **300 dpi 去白边 PNG**。
+     - 默认自动剔除纯 DEPT、冗余 `13C+DEPT` 堆叠页（`--include-dept` 可保留）以及同核重复 1D/2D 页（`--keep-duplicates` 可保留）；
+     - **¹H**：一阶刚性多重峰包络（绝不劈半甲基/双峰）、宽活泼氢（`OH`/`NH`）防桥接、脂肪族油脂/水峰紧框护栏、巨型水峰自动跳过、低场 `9–15 ppm` 活泼氢防裁边（完美适配 DMSO-d₆）、仅在有效积分框内保留真实裂分峰标（排除 TMS 干扰 + 复杂多重峰 `≤4` 峰标限流）、稀样面对巨水峰自动放大至 `~70%` 高度并保留 `-14%` 底部留白防止积分数字贴线，支持在 `spec.json` 通过 `integral_overrides_1h` 精准锁边；
+     - **¹³C**：原始 Bruker `fid` 自动施加 `Metabonomics` 定相；多重峰感知的 `±3.0 ppm` 碳谱溶剂中心定位 + 3 参数精确 `Ref.Shift` 定标与后置复核（攻克大偏移未定标谱图且不受质子溶剂单峰杂质干扰）；空 `BC.algorithm` 防护与后置 `Whittaker` 基线核验（彻底消除重处理 `.mnova` 导致的 U 型碗状基线）；稀样 GSD 灵敏度挽救 + `≥4.0σ` 实矩阵极值救援（捕获被高倍杂质压制的真实碳峰，严禁编造 `<4σ` 噪声）；支持 `¹³C–¹⁹F`/`¹³C–³¹P` 裂分双峰双线认领（`≥0.06 ppm`）、按 `spec` 碳上限防羰基及 HMBC 截断、零误删保底护栏，以及单根溶剂中心峰标注（`77.2 CDCl3`、`39.5 DMSO`、`49.0 MeOD`）；
+     - **智能定标、2D 轴联动与净化**：原谱已手动定标溶剂/TMS 则免重定标且不重复叠加双溶剂标签；1D 触发定标后自动联动平移未定标的 2D `F1`/`F2` 轴，确保 2D 交叉峰与外挂 1D 投影 100% 对齐；相敏 2D（HSQC/NOESY/ROESY/TOCSY）缺基线自动施加 `Whittaker` 消 `t1` 竖纹，绝对值 COSY/HMBC 严禁做多项式基线；原始 Bruker HSQC 自动 `Regions2D` 调相；自动规整异常粗大/挤压的 2D 等高线（`lineWidth 0.65 / scaling 1.38`）、HSQC F1 自动紧框至质子化碳区间；一次性输出新版 `*_NMR_v1.mnova` + 纯 1D `*_NMR_v1.txt` + 全部 1D/2D 的 **300 dpi 去白边 PNG**，并在控制台实时汇报 `¹³C` 覆盖率自检结果。
      - **MestReNova 用户小提示**：导出 `NMR/` 谱包前请先**关闭桌面版 MestReNova 窗口**以免独占冲突；若本机未装 Mnova 或正开着窗口，`run-all` 会自动优雅跳过 `NMR/`，绝不影响前面全套发文图/表/Word 导出。
-3. **双向 LSD-CEGAR 全局认证 + 联合 MILP 最少交叉绘图（`nmr-pub-curator v1.1.1`）**：
+3. **双向 LSD-CEGAR 全局认证 + 联合 MILP 最少交叉绘图（`nmr-pub-curator v1.1.2`）**：
    - 接收全量 `rows[*].hmbc_all`，由 SciPy HiGHS 混合整数线性规划联合优化“100% 锁定骨架与反例异构体 + 零交叉 Bézier 弧线 + SAT 箭尖避障 + 碳号贴边 + 形式电荷/反向楔形键 + 显式 H/`NH₂` 下标起飞”。
    - **可选启用双向 LSD-CEGAR（`--cegar auto`）**：按下方指引配置官方 **LSD 3.5.3** 后，自动验证精简 HMBC 箭头集与全表同分异构体严格等价，并把贫氢盲区骨架键写入 Word 复查附录；**未安装 LSD 时零报错平滑回退 Local Joint MILP，所有功能照常运行**。
    - 支持 **`draft-2d` 先审 2D 草稿 → ChemDraw 微调 → `--user-cdxml` 零漂移（`0.000 pt`）锁结构出全套**（可选 `--preserve-user-style` 原位保真个人画风），并自动将 3D NOESY 视角 Kabsch 同步到你的手绘 2D 朝向。
@@ -57,7 +57,7 @@
 ## 一、一键安装
 
 ### Windows 用户（Antigravity 推荐）
-1. 在 [Releases](https://github.com/1918141147/np-nmr-suite/releases/latest) 下载 **`np-nmr-suite-v1.1.1.zip`**（或克隆本仓库）并完整解压。
+1. 在 [Releases](https://github.com/1918141147/np-nmr-suite/releases/latest) 下载 **`np-nmr-suite-v1.1.2.zip`**（或克隆本仓库）并完整解压。
 2. 双击运行 **`一键安装插件.bat`**（自动装入 `%USERPROFILE%\.gemini\config\plugins\np-nmr-suite`，覆盖升级时自动保留已有的 `tools/lsd/`，自动检查/安装 `uv`、可选清华 PyPI 镜像预热、连跑双 `doctor` 体检 + 薄荷醇 MILP 自检 + PyMOL 600 dpi 预热，并自动探测 MestReNova）。
 3. 重启一次 Antigravity 即可直接对话触发。
 
@@ -164,10 +164,11 @@ np-nmr-suite/
 ├── CHANGELOG.md                 # 公开版本更新记录
 ├── docs/images/                 # 青蒿素 / 薄荷醇公开实机展示图
 ├── 一键安装插件.bat / install_*  # 跨平台一键安装脚本（升级自动保留 tools/lsd/）
-├── np-nmr-suite/                # 最新版自包含插件本体（v1.1.1，含 bridge v1.7.7）
+├── np-nmr-suite/                # 最新版自包含插件本体（v1.1.2，含 bridge v1.8.0）
 ├── 1.0/                         # v1.0.0 冻结归档目录
 ├── 1.1/                         # v1.1.0 冻结归档目录
-└── 1.1.1/                       # v1.1.1 冻结归档目录
+├── 1.1.1/                       # v1.1.1 冻结归档目录
+└── 1.1.2/                       # v1.1.2 冻结归档目录
 ```
 
 ---

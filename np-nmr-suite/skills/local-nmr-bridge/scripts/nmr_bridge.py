@@ -936,16 +936,19 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
         else:
             chosen = comps[0]
         comp_id = str(chosen.get("compound_id", sp.stem))
+        formula_str = str(chosen.get("formula") or raw.get("formula") or "")
         solvent = str(chosen.get("solvent") or raw.get("solvent") or "CDCl3")
         freq_h = float(chosen.get("freq_h_mhz") or 600)
         freq_c = float(chosen.get("freq_c_mhz") or 150)
         rows = chosen.get("rows") or []
         footnotes = dict(raw.get("footnotes_1h") or {})
+        footnotes.update(raw.get("footnotes_13c") or {})
         footnotes.update(chosen.get("footnotes") or {})
         nmr_src = chosen.get("nmr_source_path") or raw.get("nmr_source_path")
         int_overrides = chosen.get("integral_overrides_1h") or raw.get("integral_overrides_1h") or None
     else:
         comp_id = str(raw.get("compound_id") or sp.stem)
+        formula_str = str(raw.get("formula") or "")
         solvent = str(raw.get("solvent") or "CDCl3")
         freq_h = float(raw.get("freq_h_mhz") or 600)
         freq_c = float(raw.get("freq_c_mhz") or 150)
@@ -953,6 +956,7 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
         footnotes = raw.get("footnotes") or {}
         nmr_src = raw.get("nmr_source_path")
         int_overrides = raw.get("integral_overrides_1h") or None
+    has_hetero_spin = bool(re.search(r"(?:^|[^A-Za-z])(?:F|P)(?:\d|$|[^a-z])", formula_str))
 
     # Pre-pass: inherit parent ctype for split CH2 a/b rows & count rows per pos
     pos_ctype: dict[str, str] = {}
@@ -987,13 +991,42 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
                 if ckey not in seen_carbon_keys:
                     seen_carbon_keys.add(ckey)
                     is_sym_pos = bool(re.search(r"[/,]", pos_base))
-                    carbons_raw.append({
+                    # Detect 13C-19F / 13C-31P spin-1/2 doublet splitting from row fields or c_footnote
+                    j_split_hz = 0.0
+                    allow_dbl = False
+                    for jk in ("j_cf_hz", "j_cp_hz", "j_split_hz"):
+                        if r.get(jk) is not None:
+                            try:
+                                j_split_hz = max(j_split_hz, float(r[jk]))
+                            except (TypeError, ValueError):
+                                pass
+                    cf = str(r.get("c_footnote") or "").strip()
+                    cf_text = str(footnotes.get(cf, "")) if cf else ""
+                    if cf_text:
+                        m_jcf = re.search(
+                            r"(?:[1-4]?J[_\s]*(?:C-?F|F-?C|C-?P|P-?C)|[1-4]?J)\s*[=≈~]\s*(\d+(?:\.\d+)?)\s*Hz",
+                            cf_text,
+                            re.I,
+                        )
+                        if m_jcf:
+                            j_split_hz = max(j_split_hz, float(m_jcf.group(1)))
+                        if re.search(r"doublet|19F|31P|J_?CF|J_?CP", cf_text, re.I):
+                            allow_dbl = True
+                    if has_hetero_spin and j_split_hz <= 0:
+                        allow_dbl = True
+                    c_entry: dict[str, Any] = {
                         "pos": pos_base,
                         "dC": dc_val,
                         "ctype": ctype or "C",
                         "dh_norm": dh_norm,
                         "equiv_carbons": 2 if is_sym_pos else 1,
-                    })
+                    }
+                    if j_split_hz > 0:
+                        c_entry["j_split_hz"] = round(j_split_hz, 2)
+                        c_entry["split_ppm"] = round(j_split_hz / max(freq_c, 50.0), 4)
+                    if allow_dbl:
+                        c_entry["allow_doublet"] = True
+                    carbons_raw.append(c_entry)
             except (TypeError, ValueError):
                 pass
 
@@ -1118,12 +1151,18 @@ def _parse_spec_for_1d(spec_path: str | Path, compound_id: str | None = None) ->
                 carbons[idx_e]["equiv_carbons"] += c_item["equiv_carbons"]
                 continue
             equiv_map[ekey] = len(carbons)
-        carbons.append({
+        c_out_item: dict[str, Any] = {
             "pos": c_item["pos"],
             "dC": c_item["dC"],
             "ctype": ct,
             "equiv_carbons": c_item["equiv_carbons"],
-        })
+        }
+        if c_item.get("j_split_hz"):
+            c_out_item["j_split_hz"] = c_item["j_split_hz"]
+            c_out_item["split_ppm"] = c_item["split_ppm"]
+        if c_item.get("allow_doublet"):
+            c_out_item["allow_doublet"] = True
+        carbons.append(c_out_item)
 
     return {
         "spec_path": str(sp),
@@ -1218,6 +1257,31 @@ def _match_13c_against_spec(obs_peaks: list[float], spec_carbons: list[dict[str,
     total_c_atoms = sum(int(sc.get("equiv_carbons", 1)) for sc in spec_carbons)
     matched_c_atoms = 0
     for sc in sorted(spec_carbons, key=lambda x: -x["dC"]):
+        split_ppm = float(sc.get("split_ppm") or 0.0)
+        eq_c = int(sc.get("equiv_carbons", 1))
+        if split_ppm >= 0.06:
+            # Match resolved C-F / C-P doublet arms (dC + half, dC - half)
+            half_sp = 0.5 * split_ppm
+            arm_hits: list[float] = []
+            for target_arm in (sc["dC"] + half_sp, sc["dC"] - half_sp):
+                bi, bd = -1, 1e9
+                for i, op in enumerate(obs_rem):
+                    d_arm = abs(op - target_arm)
+                    if d_arm < bd:
+                        bd, bi = d_arm, i
+                if bi >= 0 and bd <= max(0.30, tol * 0.75):
+                    arm_hits.append(obs_rem.pop(bi))
+            if arm_hits:
+                matched_c_atoms += eq_c
+                obs_center = round(sum(arm_hits) / len(arm_hits), 2)
+                matched.append({
+                    "pos": sc["pos"],
+                    "spec": sc["dC"],
+                    "obs": arm_hits if len(arm_hits) == 2 else arm_hits[0],
+                    "diff": round(obs_center - sc["dC"], 2),
+                    "equiv_carbons": eq_c,
+                })
+                continue
         best_i, best_d = -1, 1e9
         for i, op in enumerate(obs_rem):
             diff = abs(op - sc["dC"])
@@ -1225,11 +1289,10 @@ def _match_13c_against_spec(obs_peaks: list[float], spec_carbons: list[dict[str,
                 best_d, best_i = diff, i
         if best_i >= 0 and best_d <= tol:
             op = obs_rem.pop(best_i)
-            eq_c = int(sc.get("equiv_carbons", 1))
             matched_c_atoms += eq_c
             matched.append({"pos": sc["pos"], "spec": sc["dC"], "obs": op, "diff": round(op - sc["dC"], 2), "equiv_carbons": eq_c})
         else:
-            missing.append({"pos": sc["pos"], "spec": sc["dC"], "ctype": sc["ctype"], "equiv_carbons": int(sc.get("equiv_carbons", 1))})
+            missing.append({"pos": sc["pos"], "spec": sc["dC"], "ctype": sc["ctype"], "equiv_carbons": eq_c})
     return {
         "expected_signals": len(spec_carbons),
         "matched_signals": len(matched),
@@ -1290,6 +1353,7 @@ def analyze_1d_si(
     drop_impurities: bool = True,
     include_dept: bool = False,
     include_2d: bool = True,
+    keep_duplicates: bool = False,
     file_tag: str = "SI1D",
     hide_title: bool = True,
     hide_1d_yaxis: bool = True,
@@ -1435,6 +1499,7 @@ def analyze_1d_si(
         "hide_1d_yaxis": hide_1d_yaxis,
         "include_dept": include_dept,
         "include_2d": include_2d,
+        "keep_duplicates": keep_duplicates,
         "range_1h": list(range_1h) if range_1h else None,
         "range_13c": list(range_13c) if range_13c else None,
         "spec_protons": spec_info["protons"] if spec_info else None,
@@ -1568,6 +1633,7 @@ def build_cli() -> argparse.ArgumentParser:
     p_a1d.add_argument("--keep-impurities", action="store_true", help="Keep Mnova-classified Impurity/CS_Ref grey peak ticks (hidden by default for clean SI)")
     p_a1d.add_argument("--include-dept", action="store_true", help="Include DEPT spectra when importing from Bruker dir")
     p_a1d.add_argument("--no-2d", action="store_true", help="Skip 2D SI styling/inclusion & 2D PNG export (1D only)")
+    p_a1d.add_argument("--keep-duplicates", action="store_true", help="Keep duplicate same-nucleus 1D/2D pages instead of deduplicating")
     p_a1d.add_argument("--file-tag", default="SI1D", help="Filename tag before _v<N> (default 'SI1D'; use 'NMR' for run-all NMR/ bundle)")
     p_a1d.add_argument("--show-title", action="store_true", help="Keep top-left raw filename visible (hidden by default for SI)")
     p_a1d.add_argument("--show-yaxis", action="store_true", help="Keep 1D vertical Y-axis ticks visible (hidden by default for SI)")
@@ -1636,7 +1702,7 @@ def main() -> None:
                 auto_ref=ar_flag, auto_baseline=ab_flag, ref_ppm=args.ref_ppm, ref_h=args.ref_h,
                 total_h=args.total_h, min_rel_peak=args.min_rel_peak, min_integral_h=args.min_integral_h,
                 drop_impurities=(not args.keep_impurities), include_dept=args.include_dept,
-                include_2d=(not args.no_2d), file_tag=args.file_tag,
+                include_2d=(not args.no_2d), keep_duplicates=args.keep_duplicates, file_tag=args.file_tag,
                 hide_title=(not args.show_title), hide_1d_yaxis=(not args.show_yaxis),
                 range_1h=args.range_1h, range_13c=args.range_13c, mnova_exe=args.mnova_exe,
             )

@@ -1,6 +1,25 @@
 # Changelog
 
-All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`, `1.1/`, `1.1.1/`) and tagged on GitHub Releases.
+All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`, `1.1/`, `1.1.1/`, `1.1.2/`) and tagged on GitHub Releases.
+
+## [v1.1.2] — 2026-12-23 (Large-Offset ¹³C Referencing, Baseline Bowl Guard, ¹³C–¹⁹F/³¹P Doublets, 2D F1 Sync & Page Deduplication)
+
+### Bug Fixes & Hardening
+- **Wide-Offset Multiplet-Aware ¹³C Solvent Referencing (`local-nmr-bridge v1.8.0`)**:
+  - Widened `detectSolventOffset` for ¹³C from `±1.1 ppm` to `±3.0 ppm` and replaced raw peak-max lookup with an arithmetic-progression deuterated solvent multiplet detector (`J_CD = 14–38 Hz`), accurately centering triplets (`CDCl3`/`C6D6`/pyridine) and septets (`MeOD`/`DMSO`/acetone/`CD3CN`) even when unreferenced by `>1.4 ppm` and ignoring isolated protic solvent singlet impurities.
+  - Replaced built-in `Ref.ReferenceBySolvent` (which silently fails on `>1 ppm` offsets) with exact 3-argument `Ref.Shift(observed, expected)` + `Ref.Apply = true`, followed by post-process offset verification and `spec.reference(1, ...)` fallback.
+- **Empty `BC.algorithm` Baseline Bowl Fix & Dilute-Sample ¹H Bottom Margin (`local-nmr-bridge v1.8.0`)**:
+  - Fixed a bug where `.mnova` spectra saved with `BC.Apply = true` and `BC.algorithm = ""` reverted to severe U-shaped baseline curvature upon re-processing (`spec.process(pr)`): now explicitly sets `Whittaker (Filter=0)` for ¹³C (`Bernstein` for ¹H) whenever `BC.algorithm` is empty and re-verifies post-process ¹³C baseline drift.
+  - Adjusted dilute-sample ¹H vertical zoom bottom margin (`-5% → -14%`) so integral labels stay cleanly separated below the baseline.
+- **¹³C Spec-Guided Claiming: ¹³C–¹⁹F/³¹P Doublets, Horizon Guard, Dilute `≥4.0σ` Apex Rescue & Zero-Wipeout Guard (`local-nmr-bridge v1.8.0`)**:
+  - Added automatic parsing of `J_CF` / `J_CP` splitting from spec rows/footnotes and dual-arm claiming for resolvable heteronuclear doublets (`split ≥ 0.06 ppm`), plus symmetric doublet fallback for F/P-containing formulas.
+  - Fixed ¹³C horizontal display framing (`maxCompShift`) to include `specCarbons` maxima so downfield carbonyl signals and 2D HMBC F1 cross-peaks are never clipped out of view.
+  - Added a strict `≥4.0σ` real-matrix local-apex rescue for dilute/impurity-heavy ¹³C spectra where MestReNova GSD skips genuine `4.0–5.5σ` carbons dwarfed by large solvent/impurity peaks (never fabricates `<4.0σ` noise), plus a zero-wipeout fallback guard when spec-to-¹³C match is anomalously low.
+- **Redundant Page Deduplication & 2D F1/F2 Referencing Sync (`local-nmr-bridge v1.8.0`)**:
+  - Automatically deduplicates redundant copies of identical same-nucleus 1D (`¹H`/`¹³C`) or 2D pages inside `.mnova` files (keeping the highest-metadata page; opt out with `--keep-duplicates`), eliminating duplicate PNG exports and doubled `_NMR.txt` lines.
+  - Synchronizes unreferenced 2D `F1`/`F2` axes with the exact 1D referencing shift via `sp2.reference(dim, old, new)` so 2D cross-peaks remain 100% aligned with linked external 1D traces.
+- **Live ¹³C Coverage Audit Reporting (`nmr-pub-curator v1.1.2`)**:
+  - `run-all` now reports `dedup`, `13C_ref`, and `13C=matched/expected` directly in the console summary and emits an explicit `[WARN]` whenever ¹³C spec coverage is low (`<60%`) or a fallback warning occurs.
 
 ## [v1.1.1] — 2026-12-23 (Dilute-Sample SI 1D/2D Hardening + Diastereotopic CH₂ 3D NOESY Bijection)
 
