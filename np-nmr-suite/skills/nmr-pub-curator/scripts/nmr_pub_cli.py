@@ -522,11 +522,33 @@ def cmd_validate(spec: dict, out_dir: Path, strict_exit: bool = False) -> dict:
                 )
                 has_hetero_nb = any(nb.GetAtomicNum() in (7, 8, 9, 15, 16, 17, 35, 53) for nb in at.GetNeighbors())
                 has_o_nb = any(nb.GetAtomicNum() == 8 for nb in at.GetNeighbors())
-                if (not is_unsat) and dC_val >= 72.0 and (not has_hetero_nb):
-                    warnings.append(
-                        f"[ChemEnv] C-{tok} (dC={dC_val} ppm): downfield sp3 carbon (>=72 ppm) has NO bonded "
-                        f"heteroatom (O/N/hal) in SMILES — likely swapped with an oxygenated carbon!"
+                # Count directly bonded carbonyl / non-aromatic sp2 C-O/N neighbors (JACS Rule S5):
+                # 1,3-dicarbonyl / beta-ketoimide sp3 carbons (e.g. spiro C(=O)-C-C(=O) at 72-78 ppm) are exempt <82 ppm.
+                n_co_nbs = sum(
+                    1 for nb in at.GetNeighbors()
+                    if nb.GetAtomicNum() == 6 and (
+                        any(
+                            b.GetBondTypeAsDouble() >= 2.0 and b.GetOtherAtom(nb).GetAtomicNum() in (7, 8, 16)
+                            for b in nb.GetBonds()
+                        )
+                        or (
+                            (not nb.GetIsAromatic())
+                            and any(b.GetBondTypeAsDouble() >= 2.0 for b in nb.GetBonds())
+                            and any(w.GetAtomicNum() in (7, 8) for w in nb.GetNeighbors())
+                        )
                     )
+                )
+                if (not is_unsat) and dC_val >= 72.0 and (not has_hetero_nb):
+                    if n_co_nbs >= 2 and dC_val < 82.0:
+                        advisories.append(
+                            f"[ChemEnv] C-{tok} (dC={dC_val} ppm): downfield 1,3-dicarbonyl sp3 carbon "
+                            f"(bonded to {n_co_nbs} carbonyl/sp2-EWG carbons, <82 ppm) — exempt from heteroatom hard-block; verify assignment."
+                        )
+                    else:
+                        warnings.append(
+                            f"[ChemEnv] C-{tok} (dC={dC_val} ppm): downfield sp3 carbon (>=72 ppm) has NO bonded "
+                            f"heteroatom (O/N/hal) in SMILES — likely swapped with an oxygenated carbon!"
+                        )
                 if dC_val >= 165.0 and (not is_unsat):
                     warnings.append(
                         f"[ChemEnv] C-{tok} (dC={dC_val} ppm): >=165 ppm resonance mapped to saturated sp3 carbon!"
@@ -535,9 +557,13 @@ def cmd_validate(spec: dict, out_dir: Path, strict_exit: bool = False) -> dict:
                     warnings.append(
                         f"[ChemEnv] C-{tok} (dC={dC_val} ppm): C=O/C=N carbonyl atom in SMILES cannot have dC <= 145 ppm!"
                     )
-                if (not is_unsat) and has_o_nb and dC_val <= 42.0:
+                if (not is_unsat) and has_o_nb and dC_val <= 38.0:
                     warnings.append(
-                        f"[ChemEnv] C-{tok} (dC={dC_val} ppm): O-bonded sp3 carbon in SMILES cannot have dC <= 42 ppm!"
+                        f"[ChemEnv] C-{tok} (dC={dC_val} ppm): O-bonded sp3 carbon in SMILES cannot have dC <= 38 ppm!"
+                    )
+                elif (not is_unsat) and has_o_nb and dC_val <= 42.0:
+                    advisories.append(
+                        f"[ChemEnv] C-{tok} (dC={dC_val} ppm): unusually upfield O-bonded sp3 carbon (38-42 ppm; plausible for strained epoxide) — double-check assignment."
                     )
 
     if carbon_rows:
