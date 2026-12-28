@@ -1,6 +1,26 @@
 # Changelog
 
-All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`, `1.1/`, `1.1.1/`, `1.1.2/`) and tagged on GitHub Releases.
+All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`, `1.1/`, `1.1.1/`, `1.1.2/`, `1.1.4/`) and tagged on GitHub Releases.
+
+## [v1.1.4] — 2026-12-28 (Native ChemDraw COM 1200-dpi Export, `sync-labels` Numbering Writeback, Classic Black/Crimson JACS Preset & Handoff Cards)
+
+### New Features & Enhancements
+- **Classic Journal `JACS风` Default Styling (`style_presets.json`)**:
+  - Updated default `JACS风` palette to bold black COSY bonds (`#000000`) + crimson-red HMBC arrows (`#CC1E25`) and crimson-red β-face NOESY arrows (`#CC1E25`).
+- **Native ChemDraw COM 1200-dpi PNG Rendering & Pure-Python Fallback Fixes (`nmr_pub_cli.py`)**:
+  - On Windows with ChemDraw installed, Panel A and plain structure previews now render silently via ChemDraw COM at **1200 dpi** with full anti-aliasing using isolated ASCII temp copies (non-disruptive to open ChemDraw windows, automatically stripping duplicate captions/legends and restoring user preferences) before embedding into combined figures, PPTX, HTML Studio, and Word.
+  - Hardened pure-Python fallback renderer (for macOS/Linux or systems without ChemDraw) with proportional `pt_scale` scaling and uniform macrocycle COSY double-bond rendering.
+- **Stage-2 Carbon-Number Annotation + `sync-labels` Topology Isomorphism Writeback (`nmr_pub_cli.py`, `SKILL.md`)**:
+  - `local-nmr-bridge` now automatically emits `<id>_2D_Draft.cdxml` + `<id>_2D_Draft.png` with pre-annotated editable carbon numbers right after complete 2D elucidation.
+  - Added `sync-labels` isomorphism writeback: editing carbon numbers directly inside `<id>_2D_Draft.cdxml` in ChemDraw and running `run-all --user-cdxml` automatically syncs renamed numbers into a new versioned `*_spec_v2.json` (never overwriting the source spec) while guarding against duplicate or colliding labels.
+- **Pure-Black Word Output + Yellow-Highlighted Missing Placeholders + Verbatim `[NEXT-STEP HANDOFF]` Cards**:
+  - All confirmed Word text, tables, and SI HR-ESI-MS captions now render strictly in pure black (`#000000`); missing experimental placeholders (`[...]`) are highlighted with black text on yellow background (`WD_COLOR_INDEX.YELLOW`) so collaborators can fill them cleanly (`--track-blue` reserved strictly for revision tracking).
+  - `draft-2d` and `run-all` now emit verbatim `[NEXT-STEP HANDOFF]` cards containing exact file paths and copy-paste prompts for seamless handoff to economical/fast models in new chats.
+
+## [v1.1.3] — 2026-12-24 (`[ChemEnv]` Validator Exemptions)
+
+### Bug Fixes
+- Downgraded `[ChemEnv]` from a blocking `WARNING` to a non-blocking `ADVISORY` for `1,3`-dicarbonyl `sp³` carbons (`72.0 ≤ δC < 82.0 ppm`) and strained epoxide `C–O` carbons (`38.0–42.0 ppm`).
 
 ## [v1.1.2] — 2026-12-23 (Large-Offset ¹³C Referencing, Baseline Bowl Guard, ¹³C–¹⁹F/³¹P Doublets, 2D F1 Sync & Page Deduplication)
 

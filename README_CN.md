@@ -1,4 +1,4 @@
-# NP NMR Suite（`v1.1.2`）— 天然产物 NMR 零配置科研套件
+# NP NMR Suite（`v1.1.4`）— 天然产物 NMR 零配置科研套件
 
 <p align="center">
   <strong>免系统 Python · 跨电脑开箱即用 · 1D/2D 核磁双引擎解谱 + 双向 LSD-CEGAR 全局认证 + SI 1D/2D 自动出图 + 联合 MILP 最少交叉发表级 9 件套</strong>
@@ -18,7 +18,7 @@
 ### 1. 青蒿素 (+)-Artemisinin（`C₁₅H₂₂O₅`）— `JACS风` vs `JNP风` 双风格一键切换
 > 联合 MILP 引擎从 `61` 条全量实测 HMBC 中自动选出 `6` 条数学最优箭头（`10/10` 骨架键与 `5/5` 局部反例异构体 100% 锁定，**`0` 交叉、`0` 碰撞**，仅 `0.5 s`），同步 Kabsch 2D↔3D 对齐并调用 PyMOL 600 dpi 光追渲染：
 
-**JACS 风（默认）**（青绿粗 COSY / 红箭头 HMBC / 砖红 β 面与蓝虚线 α 面 NOESY）：
+**JACS 风（默认）**（`v1.1.4` 默认采用黑加粗 COSY `#000000` / 绯红 HMBC `#CC1E25` / 绯红 β 面与蓝虚线 α 面 NOESY；下图为早期青绿配色展示样例）：
 ![Artemisinin JACS Style](docs/images/showcase_artemisinin_JACS.png)
 
 **JNP 风**（经典黑粗 COSY / 电光蓝 HMBC / 紫色 NOESY）：
@@ -43,11 +43,11 @@
      - **¹³C**：原始 Bruker `fid` 自动施加 `Metabonomics` 定相；多重峰感知的 `±3.0 ppm` 碳谱溶剂中心定位 + 3 参数精确 `Ref.Shift` 定标与后置复核（攻克大偏移未定标谱图且不受质子溶剂单峰杂质干扰）；空 `BC.algorithm` 防护与后置 `Whittaker` 基线核验（彻底消除重处理 `.mnova` 导致的 U 型碗状基线）；稀样 GSD 灵敏度挽救 + `≥4.0σ` 实矩阵极值救援（捕获被高倍杂质压制的真实碳峰，严禁编造 `<4σ` 噪声）；支持 `¹³C–¹⁹F`/`¹³C–³¹P` 裂分双峰双线认领（`≥0.06 ppm`）、按 `spec` 碳上限防羰基及 HMBC 截断、零误删保底护栏，以及单根溶剂中心峰标注（`77.2 CDCl3`、`39.5 DMSO`、`49.0 MeOD`）；
      - **智能定标、2D 轴联动与净化**：原谱已手动定标溶剂/TMS 则免重定标且不重复叠加双溶剂标签；1D 触发定标后自动联动平移未定标的 2D `F1`/`F2` 轴，确保 2D 交叉峰与外挂 1D 投影 100% 对齐；相敏 2D（HSQC/NOESY/ROESY/TOCSY）缺基线自动施加 `Whittaker` 消 `t1` 竖纹，绝对值 COSY/HMBC 严禁做多项式基线；原始 Bruker HSQC 自动 `Regions2D` 调相；自动规整异常粗大/挤压的 2D 等高线（`lineWidth 0.65 / scaling 1.38`）、HSQC F1 自动紧框至质子化碳区间；一次性输出新版 `*_NMR_v1.mnova` + 纯 1D `*_NMR_v1.txt` + 全部 1D/2D 的 **300 dpi 去白边 PNG**，并在控制台实时汇报 `¹³C` 覆盖率自检结果。
      - **MestReNova 用户小提示**：导出 `NMR/` 谱包前请先**关闭桌面版 MestReNova 窗口**以免独占冲突；若本机未装 Mnova 或正开着窗口，`run-all` 会自动优雅跳过 `NMR/`，绝不影响前面全套发文图/表/Word 导出。
-3. **双向 LSD-CEGAR 全局认证 + 联合 MILP 最少交叉绘图（`nmr-pub-curator v1.1.2`）**：
-   - 接收全量 `rows[*].hmbc_all`，由 SciPy HiGHS 混合整数线性规划联合优化“100% 锁定骨架与反例异构体 + 零交叉 Bézier 弧线 + SAT 箭尖避障 + 碳号贴边 + 形式电荷/反向楔形键 + 显式 H/`NH₂` 下标起飞”。
+3. **双向 LSD-CEGAR 全局认证 + 联合 MILP 最少交叉绘图（`nmr-pub-curator v1.1.4`）**：
+   - 接收全量 `rows[*].hmbc_all`，由 SciPy HiGHS 混合整数线性规划联合优化“100% 锁定骨架与反例异构体 + 零交叉 Bézier 弧线 + SAT 箭尖避障 + 碳号贴边 + 形式电荷/反向楔形键 + 显式 H/`NH₂` 下标起飞”，默认采用经典期刊配色（**黑加粗 COSY `#000000` + 绯红 HMBC `#CC1E25`**）；Windows 下优先经 ChemDraw COM 静默导出 **1200 dpi 原生抗锯齿 PNG**（无 ChemDraw 或 macOS/Linux 自动走等比缩放纯 Python 渲染器）。
    - **可选启用双向 LSD-CEGAR（`--cegar auto`）**：按下方指引配置官方 **LSD 3.5.3** 后，自动验证精简 HMBC 箭头集与全表同分异构体严格等价，并把贫氢盲区骨架键写入 Word 复查附录；**未安装 LSD 时零报错平滑回退 Local Joint MILP，所有功能照常运行**。
-   - 支持 **`draft-2d` 先审 2D 草稿 → ChemDraw 微调 → `--user-cdxml` 零漂移（`0.000 pt`）锁结构出全套**（可选 `--preserve-user-style` 原位保真个人画风），并自动将 3D NOESY 视角 Kabsch 同步到你的手绘 2D 朝向。
-   - **一键交付 9 件套**：全手性纯结构 ACS 1996 `.cdxml/.png` + 最少交叉 COSY/HMBC `.cdxml` + 600 dpi 3D NOESY 合图 `.png/.pdf` + 原生可编辑 `.pptx` + 离线浏览器交互工作台 `3D_NOESY_Studio.html` + 100% 同源 Excel 审计表 + 期刊版 Word `.docx` 初稿 + **`NMR/` 完整 SI 1D/2D 谱包**；另配 **已知化合物精简模式**（JNP 灰底三线多化合物对比表 + 纯结构 `.cdxml`）。
+   - 支持 **`draft-2d` 自动出带碳号 2D 草稿 → ChemDraw 微调构象或碳号 → `sync-labels` 拓扑同构回写新版 `_spec_v2.json` → `--user-cdxml` 零漂移（`0.000 pt`）锁结构出全套**（可选 `--preserve-user-style` 原位保真个人画风），3D NOESY 视角自动 Kabsch 同步至手绘 2D 朝向；每步末尾自动输出可直接复制的 `[NEXT-STEP HANDOFF]` 交接卡片。
+   - **一键交付 9 件套**：全手性纯结构 ACS 1996 `.cdxml/.png` + 最少交叉 COSY/HMBC `.cdxml` + 600 dpi 3D NOESY 合图 `.png/.pdf` + 原生可编辑 `.pptx` + 离线浏览器交互工作台 `3D_NOESY_Studio.html` + 100% 同源 Excel 审计表 + 纯黑字体（缺失项黄底黑字高亮）期刊版 Word `.docx` 初稿 + **`NMR/` 完整 SI 1D/2D 谱包**；另配 **已知化合物精简模式**（JNP 灰底三线多化合物对比表 + 纯结构 `.cdxml`）。
 4. **防弱模型假图双保险（`inspect-smiles` + 5 层 RDKit `validate` 铁壁门禁）**：
    - **`inspect-smiles`** 支持直接从 `--smiles` / `--cdxml` / `--mol` 提取精确手性 `Mapped SMILES`（`:1..:N`）与可读重原子化学环境/邻居表，彻底杜绝 AI 凭肉眼数 SMILES 字符导致碳号串位。
    - **5 层纯 Python + RDKit 化学逻辑硬校验（0 Token，全模型通用）**：自动核对分子式/环数、碳行归属与 `ctype` 带氢数、`δC ≥ 72 ppm` 连杂原子/羰基环境、COSY 共价连通性、HMBC 键距（拦 `≥5J` 错标）以及 NOESY `alpha`/`beta` 朝向一致性，不通过直接熔断 `run-all`，绝不出假图。
@@ -57,7 +57,7 @@
 ## 一、一键安装
 
 ### Windows 用户（Antigravity 推荐）
-1. 在 [Releases](https://github.com/1918141147/np-nmr-suite/releases/latest) 下载 **`np-nmr-suite-v1.1.2.zip`**（或克隆本仓库）并完整解压。
+1. 在 [Releases](https://github.com/1918141147/np-nmr-suite/releases/latest) 下载 **`np-nmr-suite-v1.1.4.zip`**（或克隆本仓库）并完整解压。
 2. 双击运行 **`一键安装插件.bat`**（自动装入 `%USERPROFILE%\.gemini\config\plugins\np-nmr-suite`，覆盖升级时自动保留已有的 `tools/lsd/`，自动检查/安装 `uv`、可选清华 PyPI 镜像预热、连跑双 `doctor` 体检 + 薄荷醇 MILP 自检 + PyMOL 600 dpi 预热，并自动探测 MestReNova）。
 3. 重启一次 Antigravity 即可直接对话触发。
 
@@ -164,11 +164,12 @@ np-nmr-suite/
 ├── CHANGELOG.md                 # 公开版本更新记录
 ├── docs/images/                 # 青蒿素 / 薄荷醇公开实机展示图
 ├── 一键安装插件.bat / install_*  # 跨平台一键安装脚本（升级自动保留 tools/lsd/）
-├── np-nmr-suite/                # 最新版自包含插件本体（v1.1.2，含 bridge v1.8.0）
+├── np-nmr-suite/                # 最新版自包含插件本体（v1.1.4，含 bridge v1.8.0）
 ├── 1.0/                         # v1.0.0 冻结归档目录
 ├── 1.1/                         # v1.1.0 冻结归档目录
 ├── 1.1.1/                       # v1.1.1 冻结归档目录
-└── 1.1.2/                       # v1.1.2 冻结归档目录
+├── 1.1.2/                       # v1.1.2 冻结归档目录
+└── 1.1.4/                       # v1.1.4 冻结归档目录
 ```
 
 ---

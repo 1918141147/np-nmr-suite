@@ -13,7 +13,7 @@ description: >-
   skill `nmr-pub-curator`.
 ---
 
-# Local Dual-Engine NMR Bridge (`v1.1.2` — Zero-Python `uv run` Edition)
+# Local Dual-Engine NMR Bridge (`v1.1.4` — Zero-Python `uv run` Edition)
 
 Let `<skill_dir>` denote the directory containing this `SKILL.md`.
 - Entry script: `<skill_dir>/scripts/nmr_bridge.py` (PEP 0723 self-contained; run with **`uv run`** — no system Python or manual `pip install` needed!).
@@ -109,12 +109,13 @@ Whenever a 2D NMR structure elucidation reaches a **complete, confirmed structur
    - If a `.cif` or verified MMFF94/DFT 3D `.sdf`/`.xyz` conformer was used, record it in `"structure_3d_path"`.
    - Include 2–4 publication-ready English `"elucidation_paragraphs"` (planar topology + key HMBC/COSY + relative stereochemistry NOESY/J-coupling).
    - **Preserve ALL clean observed HMBC correlations in `rows[*].hmbc_all`** (do **NOT** pre-prune upstream to 12–18 arrows!): `nmr-pub-curator v1.1.0` runs Bidirectional LSD-CEGAR + Joint MILP over the full `rows[*].hmbc_all` pool to mathematically guarantee 100% structural/anti-isomer pinning while minimizing crossings. Put core diagnostic HMBCs in `"fig1a_hmbc"` only as reference/fallback for `fixed_manual` mode.
-2. **Immediately run deterministic self-validation** using a temp `--out-dir` (so no extra `_build` clutter is created in the project folder):
+2. **Immediately run deterministic self-validation AND emit numbered 2D Draft (`.cdxml` + `.png`)**:
    ```powershell
    uv run "<skill_dir>/../nmr-pub-curator/scripts/nmr_pub_cli.py" validate --spec "<id>_spec.json" --out-dir "$env:TEMP\antigravity_nmr_cache\validate"
+   uv run "<skill_dir>/../nmr-pub-curator/scripts/nmr_pub_cli.py" draft-2d --spec "<id>_spec.json" --out-dir "<working_dir>"
    ```
-   Fix any formula/IHD/ring/quaternary-HMBC issue flagged by `validate` before reporting.
-3. End with a one-line handoff note: `<id>_spec.json` is saved and validated — the user can say **"发文级别整理"** (or **"用这个 spec 出 SI 1D 谱和图"**) directly in this chat OR in a fresh chat pointing at the folder.
+   Fix any formula/IHD/ring/quaternary-HMBC issue flagged by `validate`, then deliver `<id>_spec.json`, `<id>_2D_Draft.png`, and `<id>_2D_Draft.cdxml` (with editable carbon numbers pre-annotated!).
+3. **Mandatory Next-Step Handoff Card**: Always copy the `[NEXT-STEP HANDOFF]` block printed by `draft-2d` (with exact `<id>_2D_Draft.cdxml` & `<id>_spec.json` paths and ready-to-copy prompts for switching to a lower-tier model) verbatim at the end of your reply so the user can proceed with one copy-paste!
 4. **Known compounds (“这是已知化合物，整理发文数据”)**:
    - Place outputs by default in `<active_project>/发文级数据整理/<id>_已知化合物整理_v<N>_<YYYY-MM-DD>/`.
    - Stay lean: use `summary` (and minimal targeted `probe` only for ambiguous shifts — do NOT run full 2D *de novo* elucidation or 3D NOESY), save a lightweight `series_spec.json`, run `nmr_pub_cli.py build-series-tables` (Word `.docx` + Excel `.xlsx`), and generate an editable ACS Document 1996 `.cdxml` (via `chemdraw` skill if installed, or pure-Python `nmr_pub_cli.py build-structure` fallback).

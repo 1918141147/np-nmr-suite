@@ -1,7 +1,7 @@
 ---
 name: nmr-pub-curator
 description: >-
-  Publication-grade 2D NMR data curation and figure generation workflow (v1.1.2) for
+  Publication-grade 2D NMR data curation and figure generation workflow (v1.1.4) for
   natural products and organic small molecules. Powered by Bidirectional LSD-CEGAR
   global CASE certification (auto-enabled when LSD 3.5.3 is installed, with seamless
   fallback to Local Joint MILP) and minimal-crossing HMBC selection & layout (3x
@@ -14,7 +14,7 @@ description: >-
   presets.
 ---
 
-# NP NMR Publication Curator (`nmr-pub-curator`, v1.1.2)
+# NP NMR Publication Curator (`nmr-pub-curator`, v1.1.4)
 
 Single-source publication CLI (`scripts/nmr_pub_cli.py`, zero system Python required via `uv run` with version-pinned dependencies) powered by the **Bidirectional LSD-CEGAR + Joint MILP HMBC Layout Engine (`scripts/hmbc_layout_engine/`)** (auto-runs global LSD 3.5.3 isomer equivalence certification whenever `lsd` is installed via `LSD_BIN_DIR` or `PATH`, and gracefully falls back to Local Joint MILP with zero error when LSD is absent), producing 100%-synced **Full-Stereo Plain Structure (`<id>_Structure.cdxml/.png`) + Excel Table 1 + ACS 1996 minimal-crossing COSY/HMBC `.cdxml` + PyMOL 600-dpi 3D NOESY `.pdf`/`.png` + Editable `.pptx` + Offline `3D_NOESY_Studio.html` + Journal `.docx` (with CASE/CEGAR & blind-zone review notes)** (all intermediates tucked in `_build/`). Default style: **`JACS风`** (optional **`JNP风`**); default HMBC mode: **`auto_aesthetic`** (minimal-crossing + 100% structural pinning from full `rows[*].hmbc_all`).
 
@@ -24,12 +24,12 @@ Single-source publication CLI (`scripts/nmr_pub_cli.py`, zero system Python requ
 
 ### Route A — Standard New-Compound Handoff (`*_spec.json` already exists — Fast Path!)
 1. **Locate `*_spec.json`** in the user-provided folder (or reuse the one just created in this chat). **Do NOT `read_file` the entire large JSON into context** unless `validate` reports errors — pass its path straight to the CLI!
-2. **Optional Stage-2 Human-in-the-Loop Structure Gate** (when starting from fresh AI elucidation OR when the user wants to inspect/tweak 2D perspective in ChemDraw first):
+2. **Stage-2 Human-in-the-Loop Structure & Numbering Gate** (auto-run right after `local-nmr-bridge` 2D elucidation, OR whenever the user wants to inspect/tweak 2D layout or carbon numbers in ChemDraw first):
    ```powershell
    uv run "<skill_dir>/scripts/nmr_pub_cli.py" draft-2d --spec "<SPEC.json>" --out-dir "<OUT_DIR>"
    ```
-   Show `<id>_2D_Draft.png` and pause briefly to ask: “结构与 2D 画法 OK 吗？直接继续按默认画风出全套，还是你在 ChemDraw 里调完 `.cdxml` 后发给我锁结构出图？”
-3. **Run full pipeline in ONE command** (Joint MILP / Bidirectional LSD-CEGAR `auto_aesthetic` + locked user 2D geometry + chirality-aware matching + Kabsch 2D↔3D PyMOL alignment + Excel/PPTX/HTML/Word + **auto-exported `NMR/` SI 1D+2D bundle** whenever `nmr_source_path` & Mnova are available):
+   Emits `<id>_2D_Draft.cdxml` + `<id>_2D_Draft.png` **with editable carbon numbers pre-annotated**. Show `<id>_2D_Draft.png` and pause briefly if the user wants to tweak 2D layout or carbon numbers in ChemDraw: geometry-only tweaks preserve 100% atom mapping via topology isomorphism; edited carbon numbers auto-sync into a new versioned `_spec_v2.json` via `--user-cdxml`.
+3. **Run full pipeline in ONE command** (default style: **`JACS风` = bold black COSY `#000000` + preprint crimson red HMBC `#CC1E25`**, pure black Word prose with **black-text yellow-highlighted** missing placeholders; auto-exports `NMR/` SI 1D+2D bundle whenever `nmr_source_path` & Mnova are available):
    ```powershell
    # Standard run (uses spec's structure_2d_cdxml or auto-2D, JACS风 default; auto-exports NMR/ when Mnova + nmr_source_path exist):
    uv run "<skill_dir>/scripts/nmr_pub_cli.py" run-all --spec "<SPEC.json>" --out-dir "<OUT_DIR>" --style JACS风
@@ -78,9 +78,12 @@ Skip PyMOL 3D NOESY, COSY/HMBC arrows, `Fig1_Combined`, `.pptx`, and HTML Studio
 - **Default Output Root** (unless user specifies a custom path): `<当前课题目录>\发文级数据整理\`
   - New compound: `<id>_JNP发文级整理_v<N>_<YYYY-MM-DD>\`
   - Known compound: `<id或系列名>_已知化合物整理_v<N>_<YYYY-MM-DD>\`
-- **Hard Rules**: Never overwrite source `.mnova`/`.docx`/prior versions (use `--word-out` + `--track-blue` for `.docx` revisions); never fabricate missing physical constants (`[α]`, mp, UV, IR, CCDC → leave `[...]`); never call an MMFF94 conformer an X-ray crystal structure; cap local CPU concurrency `<= 4` threads.
+- **Appended Word SI Spectra Format (Rule 9)**: Whenever raw NMR/HRMS/UV/IR data are supplied, append `Supporting Information — Experimental Spectra (<id>)` at the end of `<id>_Structure_Elucidation.docx` in JMC house order (`¹H → ¹³C → HSQC → COSY → HMBC → NOESY/ROESY → HRMS → UV → IR`, 2 centered figures/page, captions below, native `SEQ FigureS` numbering, `HSQC`/`HMBC` omit single frequency). Use **original instrument images** without redrawing (only fix wrong preset frequency headers in a versioned `.mnova` copy). Format HRMS as **1 clean spectrum + 1-row editable 6-column `af1` table (`Measured m/z | Cal m/z | Error(mmu) | Error(ppm) | Ion Formula | Ion`, single-line `Ion` column) + caption**. Keep all confirmed text, tables, and captions **pure black (`#000000`)**, and mark **missing experimental `[...]` placeholders with black text + yellow highlight** (`--track-blue` reserved strictly for revision tracking) — see `references/journal_checklist.md` Rule 9.
+- **Hard Rules**: Never overwrite source `.mnova`/`.docx`/prior versions (use `--word-out` + `--track-blue` for `.docx` revisions); never fabricate missing physical constants (`[α]`, mp, UV, IR, CCDC, HRMS → leave yellow-highlighted `[...]`); never call an MMFF94 conformer an X-ray crystal structure; cap local CPU concurrency `<= 4` threads.
 
-## 3. Mandatory Post-Delivery Hints (New-Compound Full Suite Only)
-Always end new-compound deliveries with these two concise hints:
-> - **交互编辑**：如需开关任意氢、增删/弯曲 α/β NOESY 箭头或换 3D 视角，用浏览器双击 `<化合物名>_3D_NOESY_Studio.html` 即可编辑并**一键导出高清图/可编辑 PPT**（导出配置 JSON 发给我可光追重跑 PyMOL 600 dpi）；也可用 PowerPoint/WPS 打开 `<化合物名>_Fig1_Editable.pptx`、ChemDraw 打开 `<化合物名>_Fig1A_COSY_HMBC.cdxml` 直接微调。
-> - **风格切换**：当前默认 **JACS 风**；如需黑粗 COSY / 蓝箭头 HMBC / 紫箭头 NOESY，可随时切 **JNP 风**（`--style JNP风` 或 HTML 右上角一键切换）。
+## 3. Mandatory Post-Delivery Hints & Next-Step Handoff Card (New-Compound Full Suite Only)
+Always end `draft-2d` and `run-all` deliveries with:
+1. The concise interactive-editing & style-switch hints (for `run-all`):
+   - **交互编辑**：如需开关任意氢、增删/弯曲 α/β NOESY 箭头或换 3D 视角，用浏览器双击 `<化合物名>_3D_NOESY_Studio.html` 即可编辑并**一键导出高清图/可编辑 PPT**（导出配置 JSON 发给我可光追重跑 PyMOL 600 dpi）；也可用 PowerPoint/WPS 打开 `<化合物名>_Fig1_Editable.pptx`、ChemDraw 打开 `<化合物名>_Fig1A_COSY_HMBC.cdxml` 直接微调。
+   - **风格切换**：当前默认 **JACS 风**；如需黑粗 COSY / 蓝箭头 HMBC / 紫箭头 NOESY，可随时切 **JNP 风**（`--style JNP风` 或 HTML 右上角一键切换）。
+2. **Verbatim `[NEXT-STEP HANDOFF]` Card**: Copy the exact `下一步建议` and `可直接复制提示词` printed by the CLI at the end of stdout (containing the exact `<id>_spec*.json` and `<id>_2D_Draft.cdxml` absolute paths) so the user can paste directly into a fresh chat or lower-tier model with zero path typos!

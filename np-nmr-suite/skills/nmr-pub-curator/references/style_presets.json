@@ -6,8 +6,8 @@
       "bond_length_pt": 14.4,
       "line_width_pt": 0.68,
       "bold_width_pt": 1.85,
-      "cosy_color": "#009E73",
-      "hmbc_color": "#D62728",
+      "cosy_color": "#000000",
+      "hmbc_color": "#CC1E25",
       "hmbc_line_width_pt": 0.43,
       "hmbc_head_size": 295,
       "heteroatom_bold": true,
@@ -18,7 +18,7 @@
       "ring_label_color": "#BDBDBD",
       "ring_label_size_pt": 9.5,
       "show_ring_labels": true,
-      "caption_cosy_desc": "bold teal-green bonds",
+      "caption_cosy_desc": "bold black bonds",
       "caption_hmbc_desc": "red arrows"
     },
     "panel_b": {
@@ -37,11 +37,11 @@
       "sphere_scale": 0.185,
       "noesy_styles": {
         "beta": {
-          "color": "#D62728",
+          "color": "#CC1E25",
           "mpl_ls": "-",
           "ppt_dash": "solid",
           "legend": "NOESY (β-face)",
-          "caption": "solid brick-red double-headed arrows, β-face"
+          "caption": "solid crimson-red double-headed arrows, β-face"
         },
         "alpha": {
           "color": "#1F77B4",

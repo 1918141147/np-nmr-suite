@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NP NMR Publication Kit Single-Source Compound Spec v1",
+  "type": "object",
+  "required": ["compound_id", "formula", "smiles", "solvent", "freq_h_mhz", "freq_c_mhz", "rows", "fig1a_cosy", "fig1a_hmbc", "fig1b_noesy"],
+  "properties": {
+    "compound_id": { "type": "string", "description": "Compound number or short identifier, e.g. '1' or '(-)-Menthol'" },
+    "compound_name": { "type": "string", "description": "Optional full chemical/trivial name" },
+    "formula": { "type": "string", "description": "Molecular formula, e.g. 'C10H20O'" },
+    "ihd": { "type": "integer", "description": "Index of hydrogen deficiency (auto-checked against formula)" },
+    "rings": { "type": "integer", "description": "Number of rings = IHD - (n_C=O + n_C=C + 2*n_triple)" },
+    "smiles": { "type": "string", "description": "Isomeric SMILES with exact stereochemistry; atom-map numbers [C:1] optional for explicit numbering" },
+    "atom_map_to_label": {
+      "type": "object",
+      "description": "Optional mapping from SMILES atom-map integer string (e.g. '1') to JNP position label (e.g. '1', '1\\'', 'OH', 'NH', 'Br'). If omitted, RDKit heavy-atom indices 1..N are used."
+    },
+    "structure_2d_cdxml": { "type": "string", "description": "Optional path to existing 2D CDXML to reuse exact hand-drawn 2D coordinates" },
+    "structure_2d_frag_id": { "type": "string", "description": "Optional fragment id inside structure_2d_cdxml" },
+    "structure_3d_path": { "type": "string", "description": "Optional path to 3D .cif, .mol2, .sdf, or .xyz; if omitted, RDKit ETKDGv3 + MMFF94 generates a lowest-energy 3D conformer automatically" },
+    "nmr_source_path": { "type": "string", "description": "Optional path to the raw .mnova file or Bruker NMR directory used during elucidation (enables 1-call low-cost batch SNR spot-check via local-nmr-bridge without full re-elucidation)" },
+    "conformer_source_note": { "type": "string", "description": "Auto-populated if omitted: 'single-crystal X-ray conformer' (.cif), 'DFT-optimized conformer' (.xyz), or 'MMFF94-minimized conformer' (RDKit)" },
+    "solvent": { "type": "string", "description": "NMR solvent, e.g. 'CDCl3', 'DMSO-d6', 'CD3OD'" },
+    "ref_h": { "type": "number", "description": "1H solvent reference shift, e.g. 7.26" },
+    "ref_c": { "type": "number", "description": "13C solvent reference shift, e.g. 77.16" },
+    "freq_h_mhz": { "type": "integer", "description": "1H spectrometer frequency in MHz, e.g. 600" },
+    "freq_c_mhz": { "type": "integer", "description": "13C spectrometer frequency in MHz, e.g. 150" },
+    "hresims": {
+      "type": "object",
+      "properties": {
+        "adduct": { "type": "string" },
+        "obs": { "type": "string" },
+        "calc": { "type": "string" },
+        "formula_ion": { "type": "string" },
+        "ppm": { "type": "string" },
+        "isotope_peak": { "type": "string", "description": "Optional Br/Cl M+2 measured peak note" }
+      }
+    },
+    "ring_labels": {
+      "type": "object",
+      "description": "Optional ring letter map, e.g. {'A': ['1','2','3','4','5','6']}"
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["pos", "dH"],
+        "properties": {
+          "pos": { "type": "string" },
+          "subpos": { "type": "string" },
+          "cif_label": { "type": "string" },
+          "dC": { "type": ["number", "null"] },
+          "ctype": { "type": ["string", "null"], "enum": ["C", "CH", "CH2", "CH3", null] },
+          "dH": { "type": "string" },
+          "c_footnote": { "type": ["string", "null"] },
+          "h_footnote": { "type": ["string", "null"] },
+          "cosy": { "type": "string" },
+          "hmbc_all": { "type": "string", "description": "ALL clean observed HMBC target carbons from this proton (comma/space separated, e.g. 'C-1, C-2, C-5, C-17'). Primary full candidate pool for v1.0+ Joint MILP automatic minimal-crossing selection — preserve all observed correlations without manual pre-pruning." },
+          "noesy_all": { "type": "string" }
+        }
+      }
+    },
+    "footnotes": {
+      "type": "object",
+      "description": "Map from footnote letter ('a','b','c'...) to text string"
+    },
+    "fig1a_cosy": {
+      "type": "array",
+      "items": { "type": "array", "minItems": 2, "maxItems": 2 },
+      "description": "List of [atom1_label, atom2_label] COSY bold bond pairs"
+    },
+    "fig1a_hmbc": {
+      "type": "array",
+      "items": { "type": "array", "minItems": 2, "maxItems": 2 },
+      "description": "Reference/manual list of [donor_label, target_carbon_label] HMBC arrows (used directly when hmbc_selection_mode='fixed_manual'; also merged into the full candidate pool alongside rows[*].hmbc_all in auto_aesthetic/auto_compact modes)."
+    },
+    "hmbc_selection_mode": {
+      "type": "string",
+      "enum": ["auto_aesthetic", "auto_compact", "fixed_manual"],
+      "description": "Optional v1.0+ Joint MILP HMBC selection mode: 'auto_aesthetic' (default minimal-crossing + 100% pinning), 'auto_compact' (minimum cardinality N_min), or 'fixed_manual' (route exact fig1a_hmbc list)."
+    },
+    "hmbc_must_include": {
+      "type": "array",
+      "items": { "type": "array", "minItems": 2, "maxItems": 2 },
+      "description": "Optional [donor_label, target_carbon_label] HMBC arrows forced to be drawn by the MILP solver."
+    },
+    "hmbc_must_exclude": {
+      "type": "array",
+      "items": { "type": "array", "minItems": 2, "maxItems": 2 },
+      "description": "Optional [donor_label, target_carbon_label] HMBC arrows forbidden from being drawn by the MILP solver."
+    },
+    "fig1b_noesy": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["h1", "h2", "category"],
+        "properties": {
+          "h1": { "type": "string", "description": "Proton display label, e.g. 'H-1', 'H-3a', 'H3-10'" },
+          "h2": { "type": "string" },
+          "atom1": { "type": "string", "description": "Heavy atom label carrying h1 (or explicit CIF H name)" },
+          "atom2": { "type": "string", "description": "Heavy atom label carrying h2 (or explicit CIF H name)" },
+          "h1_face": { "type": "string", "description": "Optional disambiguator for diastereotopic CH2: 'ax'/'eq'/'beta'/'alpha'/'up'/'down'" },
+          "h2_face": { "type": "string" },
+          "dist_angstrom": { "type": ["number", "null"] },
+          "category": { "type": "string", "enum": ["beta", "alpha", "interdomain"] }
+        }
+      }
+    },
+    "elucidation_paragraphs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional custom English elucidation paragraphs (if omitted, Word generator produces a clean structured draft scaffold from the validated data)"
+    },
+    "elucidation_review_notes": {
+      "type": "array",
+      "description": "Optional custom internal review appendix items (list of strings or {title, detail} objects)"
+    },
+    "word_table_layout": {
+      "type": "string",
+      "enum": ["auto", "double", "single"],
+      "description": "Optional Word Table 1 layout override: 'auto' (default: 7-col side-by-side if >16 rows, else 3-col), 'double', or 'single'"
+    },
+    "word_table_split_index": {
+      "type": "integer",
+      "description": "Optional explicit row count in the left half of the 7-column side-by-side Word Table 1"
+    },
+    "physical_data": {
+      "type": "object",
+      "description": "Optional physical constants; missing keys automatically render bracketed placeholders [xxx] in Experimental"
+    },
+    "xray_data": { "type": "string", "description": "Optional crystallographic Experimental paragraph" }
+  }
+}
