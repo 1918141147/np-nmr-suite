@@ -281,16 +281,19 @@ def test_build_word_unified_qc_si_and_seq_fields() -> None:
         txt1 = "\n".join(p.text for p in d1.paragraphs)
         assert "Quantum-Chemical Calculations" not in txt1
 
-        # 2. Full spec_v2 with BOTH DP4+ and ECD results must emit pure-black prose + SEQ TableS + SEQ FigureS + figures
+        # 2. Full spec_v2 with BOTH DP4+ (with dot-style raw level!) and ECD results + old "pending DP4+" prose
         sp_v2 = copy.deepcopy(menthol)
         sp_v2["spec_schema_version"] = "2.0"
+        sp_v2["elucidation_paragraphs"] = [
+            "The planar structure of 1 was established from 2D NMR; relative configuration pending DP4+ calculation."
+        ]
         sp_v2["qc_results"] = {
             "contract_version": "1.0",
             "hpc_project_slug": "menthol_full",
             "dp4": {
                 "completed": True,
                 "bank": "QM",
-                "level": "mPW1PW91/6-31+G(d,p) (PCM)",
+                "level": "mPW1PW91.6-31+G(d,p).PCM",
                 "opt_method": "B3LYP/6-31G(d)",
                 "energy_scheme": "G_SMD_M06-2X+Shermo",
                 "solvent": "chloroform",
@@ -327,9 +330,15 @@ def test_build_word_unified_qc_si_and_seq_fields() -> None:
         v2_docx = cli.cmd_build_word(sp_v2, td_p / "v2_out", "JACS风", preset)
         d2 = Document(str(v2_docx))
         txt2 = "\n".join(p.text for p in d2.paragraphs)
+        # Must NOT skip DP4+ paragraph just because old prose said "pending DP4+"!
         assert "DP4+ probability analysis supported (1R*,3R*,4S*)-1a" in txt2
+        assert "mPW1PW91/6-31+G(d,p) (PCM)" in txt2
+        assert "mPW1PW91.6-31+G(d,p).PCM" not in txt2
         assert "absolute configuration of 1 was assigned as (1R,3R,4S)-1" in txt2
         assert "Supporting Information — Quantum-Chemical Calculations (1)" in txt2
+        # Verify cached SEQ display numbers increment cleanly ("Table S1"/"Table S2" and "Figure S1"/"Figure S2")
+        assert "Table S1." in txt2 and "Table S2." in txt2, f"Missing sequential cached Table S1/S2:\n{txt2}"
+        assert "Figure S1." in txt2 and "Figure S2." in txt2, f"Missing sequential cached Figure S1/S2:\n{txt2}"
         xml_str = d2.element.xml
         assert xml_str.count("SEQ TableS") == 2, f"Expected 2 SEQ TableS fields, got {xml_str.count('SEQ TableS')}"
         assert xml_str.count("SEQ FigureS") == 2, f"Expected 2 SEQ FigureS fields, got {xml_str.count('SEQ FigureS')}"
@@ -343,7 +352,67 @@ def test_build_word_unified_qc_si_and_seq_fields() -> None:
             if r.text.strip() and r.font.color is not None and r.font.color.rgb is not None and str(r.font.color.rgb) != "000000"
         ]
         assert non_black == [], f"Found non-black runs in unified QC Word: {non_black}"
-    print("[PASS] test_build_word_unified_qc_si_and_seq_fields (0 non-black runs, 2 SEQ TableS + 2 SEQ FigureS)")
+    print("[PASS] test_build_word_unified_qc_si_and_seq_fields (0 non-black, cached S1/S2, formatted level, pending-DP4+ handled)")
+
+
+def test_qc_pathway_decision_branches() -> None:
+    menthol = json.loads(MENTHOL_SPEC.read_text(encoding="utf-8"))
+    dummy_p = Path("dummy_spec.json")
+
+    # 1. Rigid chromophore-free (-)-Menthol -> rigid_no_chromophore (skips DP4+, warns Mosher/VCD!)
+    r_men = cli._recommend_qc_pathway(copy.deepcopy(menthol), dummy_p)
+    assert r_men["route"] == "rigid_no_chromophore", f"Expected rigid_no_chromophore, got {r_men}"
+    assert "Mosher" in r_men["chromophore_note"]
+
+    # 2. Rigid chromophore-bearing bicyclic ketone with NOESY lock -> rigid_direct_ecd (skips DP4+!)
+    sp_rigid_chr = {
+        "compound_id": "K1",
+        "formula": "C8H12O",
+        "smiles": "O=[C:1]1[CH2:2][C@@H:3]2[CH2:4][CH2:5][C@@H:6]1[CH2:7][CH2:8]2",
+        "atom_map_to_label": {str(i): str(i) for i in range(1, 9)},
+        "solvent": "CDCl3",
+        "fig1b_noesy": [{"h1": "H-3", "h2": "H-6", "atom1": "3", "atom2": "6", "category": "beta"}],
+    }
+    r_rig = cli._recommend_qc_pathway(sp_rigid_chr, dummy_p)
+    assert r_rig["route"] == "rigid_direct_ecd", f"Expected rigid_direct_ecd, got {r_rig}"
+
+    # 3. X-ray crystal available -> xray_available
+    sp_xray = copy.deepcopy(sp_rigid_chr)
+    sp_xray["xray_data"] = "Crystallographic data deposited at CCDC."
+    r_xr = cli._recommend_qc_pathway(sp_xray, dummy_p)
+    assert r_xr["route"] == "xray_available", f"Expected xray_available, got {r_xr}"
+
+    # 4. Achiral molecule (0 stereocenters) -> achiral
+    sp_ach = {
+        "compound_id": "ACH",
+        "formula": "C9H6O2",
+        "smiles": "O=[C:1]1[O:2][c:3]2[cH:4][cH:5][cH:6][cH:7][c:8]2[CH:9]=[CH:10]1",
+        "atom_map_to_label": {str(i): str(i) for i in range(1, 11)},
+        "solvent": "CDCl3",
+        "fig1b_noesy": [],
+    }
+    r_ach = cli._recommend_qc_pathway(sp_ach, dummy_p)
+    assert r_ach["route"] == "achiral", f"Expected achiral, got {r_ach}"
+
+    # 5. Unassigned >=2 stereocenters -> dp4_required
+    sp_un = copy.deepcopy(menthol)
+    sp_un["smiles"] = "[CH3:7][CH:1]1[CH2:6][CH2:5][CH:4]([CH:8]([CH3:9])[CH3:10])[CH:3]([OH:11])[CH2:2]1"
+    r_un = cli._recommend_qc_pathway(sp_un, dummy_p)
+    assert r_un["route"] == "dp4_required", f"Expected dp4_required, got {r_un}"
+
+    # 6. Flexible 14-membered macrocycle with filled wedges -> flexible_or_uncovered_choice (A/B choice!)
+    sp_mac = {
+        "compound_id": "MAC",
+        "formula": "C16H28O2",
+        "smiles": "[C@@H:1]1([CH3:15])[CH2:2][CH2:3][CH2:4][CH2:5][C@@:6]([CH3:16])([OH:17])[CH2:7][CH2:8][CH2:9][CH2:10][CH2:11][CH2:12][CH2:13][C:14](=[O:18])1",
+        "atom_map_to_label": {str(i): str(i) for i in range(1, 19)},
+        "solvent": "CDCl3",
+        "fig1b_noesy": [{"h1": "H-1", "h2": "H3-16", "atom1": "1", "atom2": "16", "category": "beta"}],
+    }
+    r_mac = cli._recommend_qc_pathway(sp_mac, dummy_p)
+    assert r_mac["route"] == "flexible_or_uncovered_choice", f"Expected flexible_or_uncovered_choice, got {r_mac}"
+    assert len(r_mac["options"]) == 2
+    print("[PASS] test_qc_pathway_decision_branches (6/6 stereochemistry routing cases PASS)")
 
 
 def main() -> int:
@@ -354,7 +423,8 @@ def main() -> int:
     test_draft_and_lock_numbering_mode_a()
     test_build_3d_mol_dft_chirality_and_autodiscovery()
     test_build_word_unified_qc_si_and_seq_fields()
-    print("\nALL np-nmr-suite Phase 0+1+2 regression tests PASSED!")
+    test_qc_pathway_decision_branches()
+    print("\nALL np-nmr-suite Phase 0+1+2+3-pre regression tests PASSED!")
     return 0
 
 

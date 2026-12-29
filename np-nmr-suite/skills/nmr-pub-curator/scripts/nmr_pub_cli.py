@@ -4635,13 +4635,36 @@ def cmd_build_word(
     dp4_q = qc_res.get("dp4") if (qc_res and isinstance(qc_res.get("dp4"), dict) and qc_res["dp4"].get("completed")) else None
     ecd_q = qc_res.get("ecd") if (qc_res and isinstance(qc_res.get("ecd"), dict) and qc_res["ecd"].get("completed")) else None
     existing_prose_blob = " ".join(spec.get("elucidation_paragraphs") or [])
-    if (dp4_q or ecd_q) and ("DP4+" not in existing_prose_blob and "TD-DFT ECD" not in existing_prose_blob):
+    has_completed_dp4_prose = bool(
+        re.search(r"DP4\+.{0,100}\d+(?:\.\d+)?\s*%", existing_prose_blob, re.IGNORECASE)
+    )
+    has_completed_ecd_prose = bool(
+        re.search(r"(?:TD-DFT\s+)?ECD.{0,120}(?:assign(?:ed)?|confirm(?:ed)?|establish(?:ed)?|cosine\s+similarity)", existing_prose_blob, re.IGNORECASE)
+        and not re.search(r"(?:pending|to\s+be\s+determined|future)\s+(?:TD-DFT\s+)?ECD", existing_prose_blob, re.IGNORECASE)
+    )
+
+    def _fmt_qc_level(raw_lvl: object) -> str:
+        s_l = str(raw_lvl or "").strip()
+        if not s_l:
+            return "mPW1PW91/6-31+G(d,p) (PCM)"
+        if "/" in s_l:
+            return s_l
+        pts = s_l.split(".")
+        if len(pts) == 3:
+            fn = "ωB97X-D" if pts[0].lower() in ("wb97xd", "wb97x-d") else pts[0]
+            return f"{fn}/{pts[1]} ({pts[2]})"
+        if len(pts) == 2:
+            fn = "ωB97X-D" if pts[0].lower() in ("wb97xd", "wb97x-d") else pts[0]
+            return f"{fn}/{pts[1]}"
+        return s_l
+
+    if dp4_q or ecd_q:
         qc_sents: list[str] = []
-        if dp4_q:
+        if dp4_q and not has_completed_dp4_prose:
             w_desc = dp4_q.get("winner_stereo_descriptor") or dp4_q.get("winner_label") or dp4_q.get("winner_isomer_id")
             w_prob = dp4_q.get("winner_full_prob_pct")
             e_sch = dp4_q.get("energy_scheme") or "Boltzmann"
-            lvl = dp4_q.get("level") or "mPW1PW91/6-31+G(d,p)"
+            lvl = _fmt_qc_level(dp4_q.get("level"))
             opt_m = dp4_q.get("opt_method") or "B3LYP/6-31G(d)"
             halo_tag = " (HALO-DP4+ MSTD)" if dp4_q.get("halo_dp4_used") else ""
             prob_s = f"{float(w_prob):.2f}%" if w_prob is not None else "[xx.xx]%"
@@ -4652,7 +4675,7 @@ def cmd_build_word(
                 f"{lvl}//{opt_m} level ({e_sch} weighting){halo_tag}; DP4+ probability analysis supported {w_desc} "
                 f"with an overall probability of {prob_s}{warn_s} (Supporting Information)."
             )
-        if ecd_q:
+        if ecd_q and not has_completed_ecd_prose:
             a_ent = ecd_q.get("assigned_enantiomer") or "unassigned"
             a_desc = ecd_q.get("assigned_stereo_descriptor") or cid
             td_m = ecd_q.get("tddft_method") or "CAM-B3LYP/def2-TZVP"
@@ -4941,8 +4964,12 @@ def cmd_build_word(
             uf_el.set(qn("w:val"), "true")
             settings_el.append(uf_el)
 
+        seq_counts: dict[str, int] = {}
+
         def _add_word_seq(p_obj, seq_name: str, sz_pt: float = 9.5) -> None:
-            for kind, val in (("begin", None), ("instr", f" SEQ {seq_name} \\* ARABIC \\* CHARFORMAT "), ("separate", None), ("text", "1"), ("end", None)):
+            seq_counts[seq_name] = seq_counts.get(seq_name, 0) + 1
+            cached_num = str(seq_counts[seq_name])
+            for kind, val in (("begin", None), ("instr", f" SEQ {seq_name} \\* ARABIC \\* CHARFORMAT "), ("separate", None), ("text", cached_num), ("end", None)):
                 r_seq = p_obj.add_run()
                 r_seq.font.name = "Times New Roman"
                 r_seq.font.size = Pt(sz_pt)
@@ -4997,10 +5024,11 @@ def cmd_build_word(
         # Computational details summary (pure black, zero fabricated values)
         meth_bits = []
         if dp4_q:
+            dp4_lvl_disp = _fmt_qc_level(dp4_q.get("level"))
             meth_bits.append(
                 f"DP4+ NMR calculations ({dp4_q.get('bank', 'QM')} parameter set): geometry optimization at "
                 f"{dp4_q.get('opt_method', 'B3LYP/6-31G(d)')}, GIAO NMR shielding tensors at "
-                f"{dp4_q.get('level', 'mPW1PW91/6-31+G(d,p)')} in {dp4_q.get('solvent', 'chloroform')}, "
+                f"{dp4_lvl_disp} in {dp4_q.get('solvent', 'chloroform')}, "
                 f"Boltzmann-weighted with {dp4_q.get('energy_scheme', 'Boltzmann')}."
             )
         if ecd_q:
@@ -5014,10 +5042,11 @@ def cmd_build_word(
 
         # DP4+ summary table (SEQ TableS)
         if dp4_q:
+            dp4_lvl_disp = _fmt_qc_level(dp4_q.get("level"))
             p_tcap = doc.add_paragraph(); p_tcap.paragraph_format.space_before = Pt(6); p_tcap.paragraph_format.space_after = Pt(3)
             p_tcap.paragraph_format.keep_with_next = True
             ar(p_tcap, "Table S", b=True, sz=9.5); _add_word_seq(p_tcap, "TableS", 9.5)
-            ar_chem(p_tcap, f". Summary of DP4+ Probability Analysis for {cid} ({dp4_q.get('level', '')}, {dp4_q.get('energy_scheme', '')}).", b=True, sz=9.5)
+            ar_chem(p_tcap, f". Summary of DP4+ Probability Analysis for {cid} ({dp4_lvl_disp}, {dp4_q.get('energy_scheme', '')}).", b=True, sz=9.5)
             all_probs = dp4_q.get("all_isomers_prob_pct") or {}
             win_id_q = str(dp4_q.get("winner_isomer_id") or "")
             dp4_rows = []
@@ -5061,10 +5090,11 @@ def cmd_build_word(
         # Embed high-resolution QC PNG figures (SEQ FigureS — continues seamlessly into Experimental Spectra!)
         qc_fig_items: list[tuple[str, str]] = []
         if dp4_q:
+            dp4_lvl_disp = _fmt_qc_level(dp4_q.get("level"))
             if dp4_q.get("fig_regression_png") and os.path.isfile(dp4_q["fig_regression_png"]):
                 qc_fig_items.append((
                     dp4_q["fig_regression_png"],
-                    f"DP4+ 13C linear regression and probability summary of candidate diastereomers of {cid} ({dp4_q.get('level', '')}, {dp4_q.get('energy_scheme', '')}).",
+                    f"DP4+ 13C linear regression and probability summary of candidate diastereomers of {cid} ({dp4_lvl_disp}, {dp4_q.get('energy_scheme', '')}).",
                 ))
             if dp4_q.get("fig_si_errors_png") and os.path.isfile(dp4_q["fig_si_errors_png"]):
                 qc_fig_items.append((
@@ -6664,8 +6694,12 @@ def _append_si_spectra_to_word(out_dir: Path, spec_path: Path, parsed: dict[str,
         run.bold = bold
         run.font.color.rgb = _RGB(*color)
 
+    seq_cache: dict[str, int] = {}
+
     def _add_seq(p, seq_name="FigureS"):
-        for kind, val in (("begin", None), ("instr", f" SEQ {seq_name} \\* ARABIC \\* CHARFORMAT "), ("separate", None), ("text", "1"), ("end", None)):
+        seq_cache[seq_name] = seq_cache.get(seq_name, 0) + 1
+        cached_val = str(seq_cache[seq_name])
+        for kind, val in (("begin", None), ("instr", f" SEQ {seq_name} \\* ARABIC \\* CHARFORMAT "), ("separate", None), ("text", cached_val), ("end", None)):
             r = p.add_run()
             _set_run(r, size_pt=9.5, bold=True)
             if kind == "instr":
@@ -6684,6 +6718,10 @@ def _append_si_spectra_to_word(out_dir: Path, spec_path: Path, parsed: dict[str,
         doc = _Doc(str(docx_path))
         if any("Supporting Information — Experimental Spectra" in (p.text or "") for p in doc.paragraphs):
             return
+        # Continue cached SEQ FigureS numbering cleanly after any existing QC SI figures!
+        existing_fig_seqs = len(re.findall(r"SEQ\s+FigureS\b", doc.element.xml))
+        if existing_fig_seqs > 0:
+            seq_cache["FigureS"] = existing_fig_seqs
         settings = doc.settings.element
         if settings.find(_qn("w:updateFields")) is None:
             uf = _OE("w:updateFields")
@@ -6753,6 +6791,205 @@ def _append_si_spectra_to_word(out_dir: Path, spec_path: Path, parsed: dict[str,
         print(f"  [OK] Appended SI Experimental Spectra ({len(ordered)} figures, Rule 9) -> {docx_path.name}")
     except Exception as exc:
         print(f"  [WARN] Could not auto-append SI spectra to Word ({exc}).")
+
+
+def _recommend_qc_pathway(
+    spec: dict,
+    spec_path_eff: Path,
+    coords_json: Path | None = None,
+) -> dict:
+    """Deterministic 5-branch stereochemistry & quantum-chemistry pathway advisor (0 LLM tokens).
+
+    Avoids pushing DP4+ on rigid NOESY-locked polycycles, X-ray crystals, achiral molecules,
+    or single-stereocenter compounds; warns when >210 nm UV/ECD chromophores are absent; and
+    surfaces an explicit A/B choice when macrocycles, acyclic stereocenters, uncovered centers,
+    or >4.0 A NOESY alerts exist.
+    """
+    cid_s = str(spec.get("compound_id", "compound"))
+    solv_s = str(spec.get("solvent", "CDCl3") or "CDCl3")
+    qc_cur = spec.get("qc_results") if isinstance(spec.get("qc_results"), dict) else {}
+    has_dp4_done = bool(isinstance(qc_cur.get("dp4"), dict) and qc_cur["dp4"].get("completed"))
+    has_ecd_done = bool(isinstance(qc_cur.get("ecd"), dict) and qc_cur["ecd"].get("completed"))
+    p3d_str = str(spec.get("structure_3d_path") or "").strip()
+    has_cif = bool((p3d_str.lower().endswith(".cif") and os.path.isfile(p3d_str)) or str(spec.get("xray_data") or "").strip())
+
+    mol, lbl_to_idx = build_labeled_mol(spec)
+    idx_to_lbl = {v: k.replace("'", "′") for k, v in lbl_to_idx.items()}
+    mol_c = Chem.Mol(mol)
+    for _a in mol_c.GetAtoms():
+        _a.SetAtomMapNum(0)
+    Chem.AssignStereochemistry(mol_c, cleanIt=True, force=True)
+
+    chiral_all = Chem.FindMolChiralCenters(mol_c, includeUnassigned=True, useLegacyImplementation=False)
+    n_chiral = len(chiral_all)
+    n_unassigned = sum(1 for _, c in chiral_all if c == "?")
+
+    # Detect >210 nm UV/ECD chromophores & secondary alcohols (Mosher ester option)
+    chrom_tags: list[str] = []
+    if any(a.GetIsAromatic() for a in mol_c.GetAtoms()):
+        chrom_tags.append("芳环")
+    has_carbonyl_like = any(
+        b.GetBondTypeAsDouble() >= 2.0
+        and {b.GetBeginAtom().GetAtomicNum(), b.GetEndAtom().GetAtomicNum()} & {7, 8, 16}
+        for b in mol_c.GetBonds()
+    )
+    if has_carbonyl_like:
+        chrom_tags.append("羰基/亚胺/杂双键")
+    unsat_atoms = {
+        a.GetIdx()
+        for a in mol_c.GetAtoms()
+        if a.GetIsAromatic() or any(b.GetBondTypeAsDouble() >= 2.0 for b in a.GetBonds())
+    }
+    has_conj = any(
+        b.GetBondType() == Chem.BondType.SINGLE
+        and (not b.GetIsAromatic())
+        and b.GetBeginAtomIdx() in unsat_atoms
+        and b.GetEndAtomIdx() in unsat_atoms
+        for b in mol_c.GetBonds()
+    )
+    if has_conj:
+        chrom_tags.append("共轭不饱和体系")
+    has_disulfide = any(
+        b.GetBeginAtom().GetAtomicNum() == 16 and b.GetEndAtom().GetAtomicNum() == 16
+        for b in mol_c.GetBonds()
+    )
+    if has_disulfide:
+        chrom_tags.append("二硫键")
+    has_chromophore = bool(chrom_tags)
+
+    has_sec_oh = any(
+        a.GetAtomicNum() == 6
+        and a.GetTotalNumHs() == 1
+        and a.GetHybridization() == Chem.HybridizationType.SP3
+        and any(nb.GetAtomicNum() == 8 and nb.GetTotalNumHs() == 1 for nb in a.GetNeighbors())
+        for a in mol_c.GetAtoms()
+    )
+
+    # Relative-configuration risk assessment
+    atom_rings = list(mol_c.GetRingInfo().AtomRings())
+    max_ring = max((len(r) for r in atom_rings), default=0)
+    is_macro = max_ring >= 10
+    acyclic_chiral = [
+        idx_to_lbl.get(idx, str(idx + 1))
+        for idx, _ in chiral_all
+        if not mol_c.GetAtomWithIdx(idx).IsInRing()
+    ]
+
+    noesy_list = spec.get("fig1b_noesy") or []
+    uncovered_chiral: list[str] = []
+    if n_chiral >= 2 and noesy_list:
+        norm_map = {_norm_nmr_lbl(k): v for k, v in lbl_to_idx.items()}
+        touched: set[int] = set()
+        for item in noesy_list:
+            for fk in ("atom1", "atom2"):
+                lk = _norm_nmr_lbl(item.get(fk, ""))
+                if lk in norm_map:
+                    ai = norm_map[lk]
+                    touched.add(ai)
+                    for nb in mol_c.GetAtomWithIdx(ai).GetNeighbors():
+                        touched.add(nb.GetIdx())
+        for idx, _ in chiral_all:
+            if idx not in touched:
+                uncovered_chiral.append(idx_to_lbl.get(idx, str(idx + 1)))
+
+    long_noesy: list[str] = []
+    if coords_json and coords_json.is_file():
+        try:
+            for rn in json.loads(coords_json.read_text(encoding="utf-8")).get("resolved_noesy", []):
+                if rn.get("dist_angstrom") and float(rn["dist_angstrom"]) > 4.0:
+                    long_noesy.append(f"{rn['h1']}↔{rn['h2']}({float(rn['dist_angstrom']):.1f}Å)")
+        except Exception:
+            pass
+
+    risk_notes: list[str] = []
+    if is_macro and n_chiral >= 2:
+        risk_notes.append(f"{max_ring} 元柔性大环")
+    if acyclic_chiral and n_chiral >= 2:
+        risk_notes.append(f"链状柔性手性中心 C-{','.join(acyclic_chiral[:5])}")
+    if uncovered_chiral:
+        risk_notes.append(f"无 NOESY 覆盖的手性中心 C-{','.join(uncovered_chiral[:5])}")
+    if long_noesy:
+        risk_notes.append(f"3D NOESY >4.0 Å 告警({', '.join(long_noesy[:3])})")
+
+    chrom_warn = ""
+    if not has_chromophore and n_chiral >= 1:
+        alt_s = "Mosher 酯（检测到仲醇 OH）/ VCD / 培养单晶" if has_sec_oh else "VCD / 衍生化发色团 / 培养单晶"
+        chrom_warn = f"注意：未检测到明显 >210 nm 发色团，常规 TD-DFT ECD 信号可能极弱，定绝对构型建议优先考虑 {alt_s}。"
+
+    ecd_prompt = f'算 {cid_s} 的 ECD，spec 用 "{spec_path_eff}"，溶剂 methanol（若有实测 .dsx/.csv 一并附上路径）'
+    dp4_prompt = f'算 {cid_s} 的 DP4+，spec 用 "{spec_path_eff}"，溶剂 {solv_s}'
+
+    if has_ecd_done:
+        return {
+            "route": "qc_complete",
+            "headline": "NMR + 量子化学（ECD/DP4+）全流程已闭环整合（已用 DFT 最低能构象绘制 3D NOESY 并合订连续编号 SI），肉眼复核 Fig1_Combined.png 与 Word 即可投稿。",
+            "chromophore_note": "",
+            "risk_notes": risk_notes,
+            "options": [],
+        }
+    if has_dp4_done:
+        opts = [("超算 ECD（定绝对构型）", ecd_prompt)] if has_chromophore else [("如仍需尝试超算 ECD", ecd_prompt)]
+        return {
+            "route": "dp4_done_need_ecd",
+            "headline": "DP4+ 相对构型与 DFT 构象已整合进终版 NMR 发文包；如需确证绝对构型，可按下方建议决定是否补算 ECD。",
+            "chromophore_note": chrom_warn,
+            "risk_notes": [],
+            "options": opts,
+        }
+    if has_cif:
+        return {
+            "route": "xray_available",
+            "headline": "检测到单晶 X-ray (.cif / 晶体数据)：相对构型已由单晶锁定，无需 DP4+；若为 Cu Kα 且 Flack 达标则亦无需算 ECD（仅 Mo Kα 或轻原子 Flack 不稳时按需补 ECD）。",
+            "chromophore_note": chrom_warn,
+            "risk_notes": [],
+            "options": [("仅当单晶 Flack 不稳时按需补算 ECD", ecd_prompt)],
+        }
+    if n_chiral == 0:
+        return {
+            "route": "achiral",
+            "headline": "检测到 0 个常规手性中心：无需跑 DP4+ 或常规 ECD（若存在轴手性/阻转异构可单独算 ECD），核对图谱与 Word 黄色高亮项即可投稿。",
+            "chromophore_note": "",
+            "risk_notes": [],
+            "options": [],
+        }
+    if n_unassigned >= 2:
+        return {
+            "route": "dp4_required",
+            "headline": f"检测到 {n_unassigned}/{n_chiral} 个未定死手性中心：建议先上超算跑 DP4+ 定相对构型（若后续需定绝对构型再补 ECD）。",
+            "chromophore_note": chrom_warn,
+            "risk_notes": risk_notes,
+            "options": [("先跑超算 DP4+（定相对构型）", dp4_prompt)],
+        }
+    if n_chiral == 1 or not risk_notes:
+        why = "仅 1 个手性中心（无非对映异构体）" if n_chiral == 1 else f"刚性骨架（max_ring={max_ring}）且全部 {n_chiral} 个手性中心已由 NOESY/结构锁定、无 >4 Å 冲突"
+        if has_chromophore:
+            return {
+                "route": "rigid_direct_ecd",
+                "headline": f"立体诊断：{why}，且含显色发色团（{'/'.join(chrom_tags)}）→ 建议【跳过 DP4+，直接算 TD-DFT ECD 定绝对构型】！",
+                "chromophore_note": "",
+                "risk_notes": [],
+                "options": [("跳过 DP4+，直接上超算算 ECD", ecd_prompt)],
+            }
+        return {
+            "route": "rigid_no_chromophore",
+            "headline": f"立体诊断：{why} → 【无需跑 DP4+】。",
+            "chromophore_note": chrom_warn,
+            "risk_notes": [],
+            "options": [("如已测得实测 ECD 需对照计算", ecd_prompt)],
+        }
+
+    # All stereocenters filled, but flexibility / coverage / >4 A NOESY risk exists -> transparent A/B choice!
+    opts = [
+        ("路径 A · 跳过 DP4+ 直通 ECD（若已由 NOESY/J 确信相对构型）", ecd_prompt),
+        ("路径 B · 先跑 DP4+ 复核相对构型（需将存疑中心改未定或提供候选 .mol）", dp4_prompt),
+    ]
+    return {
+        "route": "flexible_or_uncovered_choice",
+        "headline": f"立体诊断：虽然 {n_chiral} 个手性中心均已画楔键，但检测到相对构型风险项【{'；'.join(risk_notes)}】→ 请按实验把握度 2 选 1：",
+        "chromophore_note": chrom_warn,
+        "risk_notes": risk_notes,
+        "options": opts,
+    }
 
 
 def main():
@@ -6922,6 +7159,10 @@ def main():
         print(f"  * 锁定真源 JSON：{spec_path_eff}")
         print("  -> 可直接复制提示词（进入发文级全套整理）：")
         print(f'     用这个 ChemDraw "{user_cdx_eff}" 结合 "{spec_path_eff}" 整理发文级别数据')
+        qc_adv_lock = _recommend_qc_pathway(spec, spec_path_eff, coords_json=None)
+        print(f"  * 预判计算路线（{qc_adv_lock['route']}）：{qc_adv_lock['headline']}")
+        if qc_adv_lock.get("chromophore_note"):
+            print(f"    {qc_adv_lock['chromophore_note']}")
         print("=" * 68)
     elif args.cmd == "validate":
         cmd_validate(spec, out_dir, strict_exit=True)
@@ -6960,40 +7201,22 @@ def main():
         if not getattr(args, "no_nmr_export", False):
             cmd_export_nmr_bundle(spec, spec_path_eff, out_dir, dpi=getattr(args, "nmr_dpi", 300))
         cid_s = str(spec.get("compound_id", "compound"))
-        solv_s = str(spec.get("solvent", "CDCl3") or "CDCl3")
-        n_unassigned = 0
-        try:
-            _m_chk = Chem.MolFromSmiles(str(spec.get("smiles", "")))
-            if _m_chk is not None:
-                for _a in _m_chk.GetAtoms():
-                    _a.SetAtomMapNum(0)
-                Chem.AssignStereochemistry(_m_chk, cleanIt=True, force=True)
-                n_unassigned = sum(1 for _, _c in Chem.FindMolChiralCenters(_m_chk, includeUnassigned=True, useLegacyImplementation=False) if _c == "?")
-        except Exception:
-            n_unassigned = 0
+        coords_j = bdir(out_dir) / f"{safe_id(cid_s)}_pymol_coords.json"
+        qc_adv = _recommend_qc_pathway(spec, spec_path_eff, coords_json=coords_j)
         print("\n" + "=" * 68)
         print(f"[NEXT-STEP HANDOFF] {cid_s} NMR 发文级全套已生成")
         print("-" * 68)
         print(f"  * 输出目录：{out_dir}")
         print(f"  * 真源 JSON（已同步碳号）：{spec_path_eff}")
-        qc_cur = spec.get("qc_results") if isinstance(spec.get("qc_results"), dict) else {}
-        has_dp4_done = bool(isinstance(qc_cur.get("dp4"), dict) and qc_cur["dp4"].get("completed"))
-        has_ecd_done = bool(isinstance(qc_cur.get("ecd"), dict) and qc_cur["ecd"].get("completed"))
-        print("  -> 下一步建议（低级/普通模型即可继续）：")
-        if has_ecd_done:
-            print("     NMR + 量子化学（ECD/DP4+）全流程已闭环整合（已用 DFT 最低能构象绘制 3D NOESY 并合订连续编号 SI），肉眼复核 Fig1_Combined.png 与 Word 即可投稿。")
-        elif has_dp4_done:
-            print("     DP4+ 相对构型与 DFT 构象已整合进终版 NMR 发文包；如需确证绝对构型，可直接复制下方指令上超算算 ECD。")
-            print("  -> 可直接复制提示词（超算 ECD）：")
-            print(f'     算 {cid_s} 的 ECD，spec 用 "{spec_path_eff}"，溶剂 methanol（若有实测 .dsx/.csv 一并附上路径）')
-        elif n_unassigned >= 2:
-            print(f"     检测到 {n_unassigned} 个未定死手性中心，建议先上超算跑 DP4+ 定相对构型（再视发色团决定 ECD/VCD）。")
-            print("  -> 可直接复制提示词（超算 DP4+）：")
-            print(f'     算 {cid_s} 的 DP4+，spec 用 "{spec_path_eff}"，溶剂 {solv_s}')
-        else:
-            print("     先肉眼核对 Fig1_Combined.png 与 Word 黄色高亮待补项；如需定绝对构型，可直接复制下方指令上超算算 ECD。")
-            print("  -> 可直接复制提示词（超算 ECD）：")
-            print(f'     算 {cid_s} 的 ECD，spec 用 "{spec_path_eff}"，溶剂 methanol（若有实测 .dsx/.csv 一并附上路径）')
+        print(f"  * 立体与计算路径诊断（{qc_adv['route']}）：")
+        print(f"     {qc_adv['headline']}")
+        if qc_adv.get("chromophore_note"):
+            print(f"     {qc_adv['chromophore_note']}")
+        if qc_adv["options"]:
+            print("  -> 可直接复制提示词（低级/普通模型即可继续）：")
+            for opt_lbl, opt_cmd in qc_adv["options"]:
+                print(f"     [{opt_lbl}]")
+                print(f"       {opt_cmd}")
         print("=" * 68)
 
 
