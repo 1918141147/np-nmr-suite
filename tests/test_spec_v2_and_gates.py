@@ -203,13 +203,158 @@ def test_draft_and_lock_numbering_mode_a() -> None:
     print("[PASS] test_draft_and_lock_numbering_mode_a")
 
 
+def test_build_3d_mol_dft_chirality_and_autodiscovery() -> None:
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    from rdkit.Geometry import Point3D
+
+    menthol = json.loads(MENTHOL_SPEC.read_text(encoding="utf-8"))
+    with tempfile.TemporaryDirectory(prefix="nmr_test_3d_") as td:
+        td_p = Path(td)
+        # Create a real 3D (-)-Menthol .mol
+        m = Chem.AddHs(Chem.MolFromSmiles(menthol["smiles"]))
+        for a in m.GetAtoms():
+            a.SetAtomMapNum(0)
+        params = AllChem.ETKDGv3()
+        params.randomSeed = 42
+        params.numThreads = 4
+        assert AllChem.EmbedMolecule(m, params) == 0
+        AllChem.MMFFOptimizeMolecule(m)
+        dft_mol_p = td_p / "menthol_dft.mol"
+        dft_mol_p.write_text(Chem.MolToMolBlock(m), encoding="utf-8")
+
+        # 1. Auto-discovery from qc_results.dft_3d_conformer.mol_path (even without top-level structure_3d_path)
+        sp_v2 = copy.deepcopy(menthol)
+        sp_v2["spec_schema_version"] = "2.0"
+        sp_v2["qc_results"] = {
+            "contract_version": "1.0",
+            "dft_3d_conformer": {
+                "mol_path": str(dft_mol_p),
+                "xyz_path": None,
+                "method_note": "DFT-optimized lowest-energy conformer (B3LYP-D3BJ/6-31G(d))",
+                "source_stage": "ecd",
+            },
+        }
+        mol_h, atom_names, jnp_map, prov = cli.build_3d_mol(sp_v2, fast_3d=True)
+        assert "DFT-optimized lowest-energy conformer" in prov
+        assert len(jnp_map) == 11
+        assert mol_h.GetNumAtoms() == 31
+
+        # 2. Enantiomer 3D .mol must emit advisory when loaded against (-)-Menthol SMILES
+        m_inv = Chem.Mol(m)
+        conf_inv = m_inv.GetConformer()
+        for i in range(m_inv.GetNumAtoms()):
+            pt = conf_inv.GetAtomPosition(i)
+            conf_inv.SetAtomPosition(i, Point3D(pt.x, pt.y, -pt.z))
+        ent_mol_p = td_p / "menthol_ent.mol"
+        ent_mol_p.write_text(Chem.MolToMolBlock(m_inv), encoding="utf-8")
+        sp_ent = copy.deepcopy(menthol)
+        sp_ent["structure_3d_path"] = str(ent_mol_p)
+        import io as _io
+        from contextlib import redirect_stdout
+        buf = _io.StringIO()
+        with redirect_stdout(buf):
+            cli.build_3d_mol(sp_ent, fast_3d=True)
+        assert "[3D-STEREO-ADVISORY]" in buf.getvalue(), f"Expected stereo advisory, got: {buf.getvalue()}"
+    print("[PASS] test_build_3d_mol_dft_chirality_and_autodiscovery")
+
+
+def test_build_word_unified_qc_si_and_seq_fields() -> None:
+    from PIL import Image
+    from docx import Document
+
+    menthol = json.loads(MENTHOL_SPEC.read_text(encoding="utf-8"))
+    preset_all = json.loads((CURATOR_SCRIPTS.parent / "references" / "style_presets.json").read_text(encoding="utf-8"))
+    preset = preset_all["JACS风"]
+
+    with tempfile.TemporaryDirectory(prefix="nmr_test_word_qc_") as td:
+        td_p = Path(td)
+        # Create two crisp dummy QC figure PNGs
+        fig_dp4 = td_p / "Fig_DP4_JNP_Regression_1.png"
+        fig_ecd = td_p / "Fig_ECD_JNP_mirror_1.png"
+        Image.new("RGB", (600, 360), (245, 245, 245)).save(fig_dp4)
+        Image.new("RGB", (600, 360), (240, 248, 255)).save(fig_ecd)
+
+        # 1. Legacy v1 spec must NOT add Quantum-Chemical SI section
+        v1_docx = cli.cmd_build_word(copy.deepcopy(menthol), td_p / "v1_out", "JACS风", preset)
+        d1 = Document(str(v1_docx))
+        txt1 = "\n".join(p.text for p in d1.paragraphs)
+        assert "Quantum-Chemical Calculations" not in txt1
+
+        # 2. Full spec_v2 with BOTH DP4+ and ECD results must emit pure-black prose + SEQ TableS + SEQ FigureS + figures
+        sp_v2 = copy.deepcopy(menthol)
+        sp_v2["spec_schema_version"] = "2.0"
+        sp_v2["qc_results"] = {
+            "contract_version": "1.0",
+            "hpc_project_slug": "menthol_full",
+            "dp4": {
+                "completed": True,
+                "bank": "QM",
+                "level": "mPW1PW91/6-31+G(d,p) (PCM)",
+                "opt_method": "B3LYP/6-31G(d)",
+                "energy_scheme": "G_SMD_M06-2X+Shermo",
+                "solvent": "chloroform",
+                "halo_dp4_used": False,
+                "winner_isomer_id": "iso1",
+                "winner_label": "1a",
+                "winner_stereo_descriptor": "(1R*,3R*,4S*)-1a",
+                "winner_smiles_mapped": menthol["smiles"],
+                "winner_full_prob_pct": 99.62,
+                "all_isomers_prob_pct": {"iso1": 99.62, "iso2": 0.38},
+                "high_severity_warnings": 0,
+                "fig_regression_png": str(fig_dp4),
+                "classic_2015_xlsx_path": str(td_p / "DP4plus_Classic_2015_1.xlsx"),
+                "official_2023_xlsx_path": str(td_p / "DP4plusApp_Official_2023_1.xlsx"),
+            },
+            "ecd": {
+                "completed": True,
+                "opt_method": "B3LYP-D3BJ/6-31G(d)",
+                "tddft_method": "CAM-B3LYP/def2-TZVP (nstates=40)",
+                "solvent": "methanol",
+                "energy_scheme": "Shermo qRRHO",
+                "assigned_enantiomer": "primary",
+                "assigned_stereo_descriptor": "(1R,3R,4S)-1",
+                "assigned_smiles_mapped": menthol["smiles"],
+                "cosine_similarity": 0.945,
+                "energy_shift_ev": -0.15,
+                "sigma_ev": 0.30,
+                "dft_lowest_conformer_id": "1-1",
+                "dft_lowest_boltzmann_pct": 92.4,
+                "fig_mirror_png": str(fig_ecd),
+                "audit_xlsx_path": str(td_p / "Boltzmann_Audit_1.xlsx"),
+            },
+        }
+        v2_docx = cli.cmd_build_word(sp_v2, td_p / "v2_out", "JACS风", preset)
+        d2 = Document(str(v2_docx))
+        txt2 = "\n".join(p.text for p in d2.paragraphs)
+        assert "DP4+ probability analysis supported (1R*,3R*,4S*)-1a" in txt2
+        assert "absolute configuration of 1 was assigned as (1R,3R,4S)-1" in txt2
+        assert "Supporting Information — Quantum-Chemical Calculations (1)" in txt2
+        xml_str = d2.element.xml
+        assert xml_str.count("SEQ TableS") == 2, f"Expected 2 SEQ TableS fields, got {xml_str.count('SEQ TableS')}"
+        assert xml_str.count("SEQ FigureS") == 2, f"Expected 2 SEQ FigureS fields, got {xml_str.count('SEQ FigureS')}"
+        assert len(d2.inline_shapes) == 2, f"Expected 2 embedded QC figures, got {len(d2.inline_shapes)}"
+        assert "updateFields" in d2.settings.element.xml
+        # Verify pure black font (0 non-black runs)
+        non_black = [
+            r.font.color.rgb
+            for p in d2.paragraphs
+            for r in p.runs
+            if r.text.strip() and r.font.color is not None and r.font.color.rgb is not None and str(r.font.color.rgb) != "000000"
+        ]
+        assert non_black == [], f"Found non-black runs in unified QC Word: {non_black}"
+    print("[PASS] test_build_word_unified_qc_si_and_seq_fields (0 non-black runs, 2 SEQ TableS + 2 SEQ FigureS)")
+
+
 def main() -> int:
     test_version_alignment()
     test_j_parser_parity()
     test_v1_backward_compat_and_v2_contract()
     test_layer6_bredt_macrocycle_and_stereo_j()
     test_draft_and_lock_numbering_mode_a()
-    print("\nALL np-nmr-suite Phase 0+1 regression tests PASSED!")
+    test_build_3d_mol_dft_chirality_and_autodiscovery()
+    test_build_word_unified_qc_si_and_seq_fields()
+    print("\nALL np-nmr-suite Phase 0+1+2 regression tests PASSED!")
     return 0
 
 

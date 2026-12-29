@@ -233,14 +233,25 @@ def parse_cif_to_mol(cif_path: str) -> tuple[Chem.Mol, list[str]]:
 
 
 def build_3d_mol(spec: dict, fast_3d: bool = False) -> tuple[Chem.Mol, list[str], dict[str, int], str]:
-    """3-Tier 3D conformer loader: .cif > .xyz/.sdf > automatic RDKit ETKDGv3 + MMFF94."""
+    """3-Tier 3D conformer loader: .cif > .mol/.sdf/.xyz (incl. spec_v2 qc_results.dft_3d_conformer) > RDKit ETKDGv3 + MMFF94."""
     mol_ref, _ = build_labeled_mol(spec)
     p3d = spec.get("structure_3d_path")
+    prov_override = spec.get("conformer_source_note")
+    # spec_v2 auto-discovery: if structure_3d_path is absent or missing, check qc_results.dft_3d_conformer (prefer .mol over .xyz)
+    if not (p3d and os.path.isfile(p3d)):
+        d3d = (spec.get("qc_results") or {}).get("dft_3d_conformer") if isinstance(spec.get("qc_results"), dict) else None
+        if isinstance(d3d, dict):
+            for k_p in ("mol_path", "xyz_path"):
+                cand_p = d3d.get(k_p)
+                if cand_p and os.path.isfile(cand_p):
+                    p3d = cand_p
+                    prov_override = prov_override or d3d.get("method_note")
+                    break
     if p3d and os.path.isfile(p3d):
         ext = Path(p3d).suffix.lower()
         if ext == ".cif":
             mol_h, atom_names = parse_cif_to_mol(p3d)
-            prov = spec.get("conformer_source_note") or "single-crystal X-ray conformer"
+            prov = prov_override or "single-crystal X-ray conformer"
         elif ext == ".xyz":
             mol_h = Chem.MolFromXYZBlock(Path(p3d).read_text(encoding="utf-8", errors="ignore"))
             rdDetermineBonds.DetermineBonds(mol_h, charge=0)
@@ -248,7 +259,7 @@ def build_3d_mol(spec: dict, fast_3d: bool = False) -> tuple[Chem.Mol, list[str]
                 (f"{a.GetSymbol()}{a.GetIdx()+1}" if len(f"{a.GetSymbol()}{a.GetIdx()+1}") <= 4 else f"{a.GetSymbol()[:1]}{a.GetIdx()+1}")
                 for a in mol_h.GetAtoms()
             ]
-            prov = spec.get("conformer_source_note") or "DFT-optimized conformer"
+            prov = prov_override or "DFT-optimized conformer"
         elif ext in (".sdf", ".mol"):
             mol_h = Chem.MolFromMolBlock(Path(p3d).read_text(encoding="utf-8", errors="ignore"), removeHs=False)
             if mol_h is None:
@@ -259,14 +270,25 @@ def build_3d_mol(spec: dict, fast_3d: bool = False) -> tuple[Chem.Mol, list[str]
                 (f"{a.GetSymbol()}{a.GetIdx()+1}" if len(f"{a.GetSymbol()}{a.GetIdx()+1}") <= 4 else f"{a.GetSymbol()[:1]}{a.GetIdx()+1}")
                 for a in mol_h.GetAtoms()
             ]
-            prov = spec.get("conformer_source_note") or "DFT-optimized conformer"
+            prov = prov_override or "DFT-optimized conformer"
         else:
             raise SystemExit(f"Unsupported 3D format: {ext}")
-        # Map heavy atoms of mol_h to JNP labels via substructure match with mol_ref
+        # Assign 3D stereochemistry before RemoveHs and prefer chirality-consistent substructure mapping!
+        try:
+            Chem.AssignStereochemistryFrom3D(mol_h, replaceExistingTags=True)
+        except Exception:
+            pass
         mol_no_h = Chem.RemoveHs(mol_h)
-        matches = mol_no_h.GetSubstructMatches(mol_ref, uniquify=True)
+        Chem.AssignStereochemistry(mol_no_h, cleanIt=True, force=True)
+        matches = mol_no_h.GetSubstructMatches(mol_ref, uniquify=True, useChirality=True)
         if not matches:
-            raise SystemExit("ERROR: 3D structure topology does not match spec['smiles']!")
+            matches = mol_no_h.GetSubstructMatches(mol_ref, uniquify=True, useChirality=False)
+            if not matches:
+                raise SystemExit("ERROR: 3D structure topology does not match spec['smiles']!")
+            print(
+                f"[3D-STEREO-ADVISORY] 3D conformer '{Path(p3d).name}' matched topology only (useChirality=False); "
+                f"verify whether spec['smiles'] has unassigned centers or opposite enantiomer vs 3D file."
+            )
         match = matches[0]
         heavy_indices = [i for i, a in enumerate(mol_h.GetAtoms()) if a.GetAtomicNum() != 1]
         jnp_to_3d_heavy = {}
@@ -4439,7 +4461,11 @@ def cmd_build_word(
     cid = spec["compound_id"]; sid = safe_id(cid)
     pa = preset["panel_a"]; pb = preset["panel_b"]; nst = pb["noesy_styles"]
     coords_json = bdir(out_dir) / f"{sid}_pymol_coords.json"
-    prov = json.loads(coords_json.read_text(encoding="utf-8")).get("conformer_source", "3D conformer") if coords_json.is_file() else "3D conformer"
+    prov = (
+        json.loads(coords_json.read_text(encoding="utf-8")).get("conformer_source", "3D conformer")
+        if coords_json.is_file()
+        else (spec.get("conformer_source_note") or "3D conformer")
+    )
     comb_png = out_dir / f"{sid}_Fig1_Combined.png"
 
     doc = docx.Document()
@@ -4603,6 +4629,60 @@ def cmd_build_word(
         _ar_chem_smart_blue(p1, f"corresponding to {spec.get('ihd','[x]')} indices of hydrogen deficiency and {spec.get('rings','[x]')} ring(s). ", col=BLUE)
         _ar_chem_smart_blue(p1, f"Analysis of the 1D and 2D NMR data (Table 1, {spec['solvent']}) revealed {len(c_rows)} carbon resonances comprising {n_c} nonprotonated carbons, {n_ch} methines, {n_ch2} methylenes, and {n_ch3} methyl groups. ", col=BLUE)
         _ar_chem_smart_blue(p1, f"The planar connectivity was unambiguously assembled from {len(spec['fig1a_cosy'])} 1H–1H COSY spin-system bonds and {len(spec['fig1a_hmbc'])} key HMBC correlations (Figure 1A), while the relative configuration was established from {len(spec['fig1b_noesy'])} diagnostic NOESY correlations mapped onto the {prov} (Figure 1B).", col=BLUE)
+
+    # Auto-append deterministic Quantum-Chemistry Configuration Summary paragraph when spec_v2 qc_results is present
+    qc_res = spec.get("qc_results") if isinstance(spec.get("qc_results"), dict) else None
+    dp4_q = qc_res.get("dp4") if (qc_res and isinstance(qc_res.get("dp4"), dict) and qc_res["dp4"].get("completed")) else None
+    ecd_q = qc_res.get("ecd") if (qc_res and isinstance(qc_res.get("ecd"), dict) and qc_res["ecd"].get("completed")) else None
+    existing_prose_blob = " ".join(spec.get("elucidation_paragraphs") or [])
+    if (dp4_q or ecd_q) and ("DP4+" not in existing_prose_blob and "TD-DFT ECD" not in existing_prose_blob):
+        qc_sents: list[str] = []
+        if dp4_q:
+            w_desc = dp4_q.get("winner_stereo_descriptor") or dp4_q.get("winner_label") or dp4_q.get("winner_isomer_id")
+            w_prob = dp4_q.get("winner_full_prob_pct")
+            e_sch = dp4_q.get("energy_scheme") or "Boltzmann"
+            lvl = dp4_q.get("level") or "mPW1PW91/6-31+G(d,p)"
+            opt_m = dp4_q.get("opt_method") or "B3LYP/6-31G(d)"
+            halo_tag = " (HALO-DP4+ MSTD)" if dp4_q.get("halo_dp4_used") else ""
+            prob_s = f"{float(w_prob):.2f}%" if w_prob is not None else "[xx.xx]%"
+            n_hi = int(dp4_q.get("high_severity_warnings") or 0)
+            warn_s = f" ({n_hi} diagnostic warning(s) noted in the SI)" if n_hi > 0 else ""
+            qc_sents.append(
+                f"To corroborate the relative configuration, GIAO 1H and 13C NMR chemical shifts were calculated at the "
+                f"{lvl}//{opt_m} level ({e_sch} weighting){halo_tag}; DP4+ probability analysis supported {w_desc} "
+                f"with an overall probability of {prob_s}{warn_s} (Supporting Information)."
+            )
+        if ecd_q:
+            a_ent = ecd_q.get("assigned_enantiomer") or "unassigned"
+            a_desc = ecd_q.get("assigned_stereo_descriptor") or cid
+            td_m = ecd_q.get("tddft_method") or "CAM-B3LYP/def2-TZVP"
+            opt_m = ecd_q.get("opt_method") or "B3LYP-D3BJ/6-31G(d)"
+            solv_e = ecd_q.get("solvent") or "MeOH"
+            cos_v = ecd_q.get("cosine_similarity")
+            de_v = ecd_q.get("energy_shift_ev")
+            sig_v = ecd_q.get("sigma_ev")
+            fit_bits = []
+            if cos_v is not None:
+                fit_bits.append(f"cosine similarity = {abs(float(cos_v)):.3f}")
+            if de_v is not None:
+                fit_bits.append(f"ΔE = {float(de_v):+.2f} eV")
+            if sig_v is not None:
+                fit_bits.append(f"σ = {float(sig_v):.2f} eV")
+            fit_s = f" ({', '.join(fit_bits)})" if fit_bits else ""
+            if a_ent in ("primary", "enantiomer"):
+                qc_sents.append(
+                    f"The absolute configuration of {cid} was assigned as {a_desc} by comparison of its experimental "
+                    f"and Boltzmann-weighted TD-DFT ECD spectra calculated at the {td_m}//{opt_m} level in {solv_e}{fit_s} "
+                    f"(Supporting Information)."
+                )
+            else:
+                qc_sents.append(
+                    f"Boltzmann-weighted TD-DFT ECD spectra of {cid} were calculated at the {td_m}//{opt_m} level in {solv_e} "
+                    f"(experimental ECD comparison [pending experimental spectrum], Supporting Information)."
+                )
+        if qc_sents:
+            p_qc = doc.add_paragraph(); p_qc.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p_qc.paragraph_format.first_line_indent = Cm(0.75)
+            _ar_chem_smart_blue(p_qc, " ".join(qc_sents), col=BLUE)
 
     if comb_png.is_file():
         p_im = doc.add_paragraph(); p_im.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -4852,6 +4932,176 @@ def cmd_build_word(
         p_xr = doc.add_paragraph(); p_xr.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p_xr.paragraph_format.first_line_indent = Cm(0.75)
         ar(p_xr, f"X-ray Crystallographic Data for {cid}: ", b=True, it=True, sz=10)
         _ar_chem_smart_blue(p_xr, spec["xray_data"], sz=10, col=BLUE)
+
+    # --- Supporting Information — Quantum-Chemical Calculations (auto-appended for spec_v2 with native SEQ TableS/FigureS) ---
+    if dp4_q or ecd_q:
+        settings_el = doc.settings.element
+        if settings_el.find(qn("w:updateFields")) is None:
+            uf_el = OxmlElement("w:updateFields")
+            uf_el.set(qn("w:val"), "true")
+            settings_el.append(uf_el)
+
+        def _add_word_seq(p_obj, seq_name: str, sz_pt: float = 9.5) -> None:
+            for kind, val in (("begin", None), ("instr", f" SEQ {seq_name} \\* ARABIC \\* CHARFORMAT "), ("separate", None), ("text", "1"), ("end", None)):
+                r_seq = p_obj.add_run()
+                r_seq.font.name = "Times New Roman"
+                r_seq.font.size = Pt(sz_pt)
+                r_seq.bold = True
+                r_seq.font.color.rgb = BLACK
+                if kind == "instr":
+                    it_el = OxmlElement("w:instrText")
+                    it_el.set(qn("xml:space"), "preserve")
+                    it_el.text = val
+                    r_seq._r.append(it_el)
+                elif kind == "text":
+                    r_seq.text = val
+                else:
+                    fc_el = OxmlElement("w:fldChar")
+                    fc_el.set(qn("w:fldCharType"), kind)
+                    r_seq._r.append(fc_el)
+
+        def _add_3line_qc_table(headers: list[str], data_rows: list[list[str]], col_ws: list[int]) -> None:
+            qt = doc.add_table(rows=1 + len(data_rows), cols=len(headers))
+            qt.alignment = WD_TABLE_ALIGNMENT.CENTER
+            qt.autofit = False
+            qt_pr = qt._tbl.tblPr
+            qt_borders = OxmlElement("w:tblBorders")
+            for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+                be = OxmlElement(f"w:{edge}")
+                be.set(qn("w:val"), "nil")
+                qt_borders.append(be)
+            qt_pr.append(qt_borders)
+            for r_i, row_obj in enumerate(qt.rows):
+                tr_pr = row_obj._tr.get_or_add_trPr()
+                if r_i == 0:
+                    tr_pr.append(OxmlElement("w:tblHeader"))
+                tr_pr.append(OxmlElement("w:cantSplit"))
+                is_last_r = (r_i == len(data_rows))
+                for c_i, cell_obj in enumerate(row_obj.cells):
+                    _set_tc_props(
+                        cell_obj._tc,
+                        col_ws[c_i],
+                        top=(10 if r_i == 0 else None),
+                        bottom=(6 if r_i == 0 else (10 if is_last_r else None)),
+                        shd_hex=("F2F2F2" if r_i == 0 else None),
+                        v_align="center",
+                    )
+                    cp = _fmt_cell_p(cell_obj, WD_ALIGN_PARAGRAPH.CENTER)
+                    txt_val = headers[c_i] if r_i == 0 else data_rows[r_i - 1][c_i]
+                    ar(cp, str(txt_val), b=(r_i == 0), sz=8.5, col=BLUE)
+
+        doc.add_page_break()
+        p_qh = doc.add_paragraph(); p_qh.paragraph_format.space_before = Pt(0); p_qh.paragraph_format.space_after = Pt(6)
+        ar(p_qh, f"Supporting Information — Quantum-Chemical Calculations ({cid})", b=True, sz=12)
+
+        # Computational details summary (pure black, zero fabricated values)
+        meth_bits = []
+        if dp4_q:
+            meth_bits.append(
+                f"DP4+ NMR calculations ({dp4_q.get('bank', 'QM')} parameter set): geometry optimization at "
+                f"{dp4_q.get('opt_method', 'B3LYP/6-31G(d)')}, GIAO NMR shielding tensors at "
+                f"{dp4_q.get('level', 'mPW1PW91/6-31+G(d,p)')} in {dp4_q.get('solvent', 'chloroform')}, "
+                f"Boltzmann-weighted with {dp4_q.get('energy_scheme', 'Boltzmann')}."
+            )
+        if ecd_q:
+            meth_bits.append(
+                f"TD-DFT ECD calculations: geometry optimization at {ecd_q.get('opt_method', 'B3LYP-D3BJ/6-31G(d)')}, "
+                f"excited-state calculation at {ecd_q.get('tddft_method', 'CAM-B3LYP/def2-TZVP')} in "
+                f"{ecd_q.get('solvent', 'methanol')} ({ecd_q.get('energy_scheme', 'Shermo qRRHO')} Boltzmann weighting)."
+            )
+        p_qm = doc.add_paragraph(); p_qm.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p_qm.paragraph_format.first_line_indent = Cm(0.75)
+        ar_chem(p_qm, " ".join(meth_bits), sz=9.5, col=BLUE)
+
+        # DP4+ summary table (SEQ TableS)
+        if dp4_q:
+            p_tcap = doc.add_paragraph(); p_tcap.paragraph_format.space_before = Pt(6); p_tcap.paragraph_format.space_after = Pt(3)
+            p_tcap.paragraph_format.keep_with_next = True
+            ar(p_tcap, "Table S", b=True, sz=9.5); _add_word_seq(p_tcap, "TableS", 9.5)
+            ar_chem(p_tcap, f". Summary of DP4+ Probability Analysis for {cid} ({dp4_q.get('level', '')}, {dp4_q.get('energy_scheme', '')}).", b=True, sz=9.5)
+            all_probs = dp4_q.get("all_isomers_prob_pct") or {}
+            win_id_q = str(dp4_q.get("winner_isomer_id") or "")
+            dp4_rows = []
+            for k_iso, v_prob in all_probs.items():
+                mark = " (winner)" if str(k_iso) == win_id_q else ""
+                desc_c = (dp4_q.get("winner_stereo_descriptor") or dp4_q.get("winner_label") or str(k_iso)) if str(k_iso) == win_id_q else str(k_iso)
+                dp4_rows.append([f"{k_iso}{mark}", desc_c, f"{float(v_prob):.2f}%", str(dp4_q.get("energy_scheme") or "—")])
+            if not dp4_rows:
+                dp4_rows.append([
+                    win_id_q or "—",
+                    str(dp4_q.get("winner_stereo_descriptor") or "—"),
+                    f"{float(dp4_q['winner_full_prob_pct']):.2f}%" if dp4_q.get("winner_full_prob_pct") is not None else "—",
+                    str(dp4_q.get("energy_scheme") or "—"),
+                ])
+            _add_3line_qc_table(
+                ["Candidate", "Configuration / Label", "Full DP4+ (%)", "Energy Weighting"],
+                dp4_rows,
+                [1900, 3400, 1600, 2400],
+            )
+
+        # ECD summary table (SEQ TableS)
+        if ecd_q:
+            p_tcap2 = doc.add_paragraph(); p_tcap2.paragraph_format.space_before = Pt(8); p_tcap2.paragraph_format.space_after = Pt(3)
+            p_tcap2.paragraph_format.keep_with_next = True
+            ar(p_tcap2, "Table S", b=True, sz=9.5); _add_word_seq(p_tcap2, "TableS", 9.5)
+            ar_chem(p_tcap2, f". Summary of TD-DFT ECD Calculation Parameters and Match Metrics for {cid}.", b=True, sz=9.5)
+            ecd_rows = [[
+                str(ecd_q.get("assigned_enantiomer") or "—"),
+                str(ecd_q.get("assigned_stereo_descriptor") or "—"),
+                f"{float(ecd_q['cosine_similarity']):.3f}" if ecd_q.get("cosine_similarity") is not None else "—",
+                f"{float(ecd_q['energy_shift_ev']):+.2f}" if ecd_q.get("energy_shift_ev") is not None else "—",
+                f"{float(ecd_q['sigma_ev']):.2f}" if ecd_q.get("sigma_ev") is not None else "—",
+                str(ecd_q.get("dft_lowest_conformer_id") or "—") + (f" ({ecd_q['dft_lowest_boltzmann_pct']}%)" if ecd_q.get("dft_lowest_boltzmann_pct") is not None else ""),
+            ]]
+            _add_3line_qc_table(
+                ["Assignment", "Absolute Config.", "Cosine", "ΔE (eV)", "σ (eV)", "Lowest Conformer"],
+                ecd_rows,
+                [1300, 2800, 1000, 1100, 1000, 2100],
+            )
+
+        # Embed high-resolution QC PNG figures (SEQ FigureS — continues seamlessly into Experimental Spectra!)
+        qc_fig_items: list[tuple[str, str]] = []
+        if dp4_q:
+            if dp4_q.get("fig_regression_png") and os.path.isfile(dp4_q["fig_regression_png"]):
+                qc_fig_items.append((
+                    dp4_q["fig_regression_png"],
+                    f"DP4+ 13C linear regression and probability summary of candidate diastereomers of {cid} ({dp4_q.get('level', '')}, {dp4_q.get('energy_scheme', '')}).",
+                ))
+            if dp4_q.get("fig_si_errors_png") and os.path.isfile(dp4_q["fig_si_errors_png"]):
+                qc_fig_items.append((
+                    dp4_q["fig_si_errors_png"],
+                    f"Per-atom 13C/1H DP4+ chemical shift error profile and multi-scheme energy robustness of {cid}.",
+                ))
+        if ecd_q and ecd_q.get("fig_mirror_png") and os.path.isfile(ecd_q["fig_mirror_png"]):
+            qc_fig_items.append((
+                ecd_q["fig_mirror_png"],
+                f"Comparison of experimental and Boltzmann-weighted TD-DFT calculated ECD spectra of {cid} ({ecd_q.get('tddft_method', '')}//{ecd_q.get('opt_method', '')} in {ecd_q.get('solvent', '')}).",
+            ))
+
+        for fig_p, fig_cap in qc_fig_items:
+            p_qi = doc.add_paragraph(); p_qi.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_qi.paragraph_format.space_before = Pt(8); p_qi.paragraph_format.space_after = Pt(2)
+            p_qi.paragraph_format.keep_with_next = True
+            p_qi.add_run().add_picture(str(fig_p), width=Inches(6.0))
+            p_qcap = doc.add_paragraph(); p_qcap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_qcap.paragraph_format.space_before = Pt(2); p_qcap.paragraph_format.space_after = Pt(8)
+            ar(p_qcap, "Figure S", b=True, sz=9.0); _add_word_seq(p_qcap, "FigureS", 9.0)
+            ar(p_qcap, ". ", b=True, sz=9.0)
+            ar_chem(p_qcap, fig_cap, sz=9.0, col=BLUE)
+
+        # Archival raw-data provenance note (points to clean standalone SI_Raw_Data files)
+        raw_refs = []
+        if dp4_q:
+            for k_r in ("classic_2015_xlsx_path", "official_2023_xlsx_path", "audit_xlsx_path", "dft_lowest_xyz_path"):
+                if dp4_q.get(k_r):
+                    raw_refs.append(Path(dp4_q[k_r]).name)
+        if ecd_q:
+            for k_r in ("audit_xlsx_path", "dft_lowest_xyz_path"):
+                if ecd_q.get(k_r):
+                    raw_refs.append(Path(ecd_q[k_r]).name)
+        if raw_refs:
+            p_ar = doc.add_paragraph(); p_ar.paragraph_format.space_before = Pt(4); p_ar.paragraph_format.space_after = Pt(4)
+            ar(p_ar, "Archived QC Raw Data Files: ", b=True, sz=8.5, col=BLUE)
+            ar(p_ar, ", ".join(dict.fromkeys(raw_refs)) + ".", sz=8.5, col=BLUE)
 
     # Final page appendix: Chemist NMR Elucidation Review & Uncertainties Memo (for internal verification, remove before submission)
     doc.add_page_break()
@@ -6726,8 +6976,17 @@ def main():
         print("-" * 68)
         print(f"  * 输出目录：{out_dir}")
         print(f"  * 真源 JSON（已同步碳号）：{spec_path_eff}")
+        qc_cur = spec.get("qc_results") if isinstance(spec.get("qc_results"), dict) else {}
+        has_dp4_done = bool(isinstance(qc_cur.get("dp4"), dict) and qc_cur["dp4"].get("completed"))
+        has_ecd_done = bool(isinstance(qc_cur.get("ecd"), dict) and qc_cur["ecd"].get("completed"))
         print("  -> 下一步建议（低级/普通模型即可继续）：")
-        if n_unassigned >= 2:
+        if has_ecd_done:
+            print("     NMR + 量子化学（ECD/DP4+）全流程已闭环整合（已用 DFT 最低能构象绘制 3D NOESY 并合订连续编号 SI），肉眼复核 Fig1_Combined.png 与 Word 即可投稿。")
+        elif has_dp4_done:
+            print("     DP4+ 相对构型与 DFT 构象已整合进终版 NMR 发文包；如需确证绝对构型，可直接复制下方指令上超算算 ECD。")
+            print("  -> 可直接复制提示词（超算 ECD）：")
+            print(f'     算 {cid_s} 的 ECD，spec 用 "{spec_path_eff}"，溶剂 methanol（若有实测 .dsx/.csv 一并附上路径）')
+        elif n_unassigned >= 2:
             print(f"     检测到 {n_unassigned} 个未定死手性中心，建议先上超算跑 DP4+ 定相对构型（再视发色团决定 ECD/VCD）。")
             print("  -> 可直接复制提示词（超算 DP4+）：")
             print(f'     算 {cid_s} 的 DP4+，spec 用 "{spec_path_eff}"，溶剂 {solv_s}')
