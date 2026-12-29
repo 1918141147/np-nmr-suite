@@ -37,9 +37,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-# Keep local BLAS/OpenMP threads bounded (<= 4) for thermal/stability safety on laptops
+# Keep local BLAS/OpenMP threads hard-capped (<= 4) for thermal/stability safety on laptops
 for _env_k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ.setdefault(_env_k, "4")
+    try:
+        _cur_n = int(os.environ.get(_env_k, "4"))
+    except ValueError:
+        _cur_n = 4
+    os.environ[_env_k] = str(min(max(_cur_n, 1), 4))
 
 import numpy as np
 

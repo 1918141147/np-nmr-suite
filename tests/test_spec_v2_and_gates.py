@@ -200,7 +200,22 @@ def test_draft_and_lock_numbering_mode_a() -> None:
         assert synced_p is None  # Mode A unnumbered preserves spec.json cleanly
         assert num_cdx is not None and num_cdx.is_file()
         assert num_png is not None and num_png.is_file()
-    print("[PASS] test_draft_and_lock_numbering_mode_a")
+
+        # Carbon P1-3 + AtomMapNum-before-CIP regression:
+        # Flipping ONE wedge in 1_2D_Draft.cdxml (diastereomer) MUST trigger strict [Stereo-Diff]!
+        cdx_flip = out / "1_2D_Draft_flipped.cdxml"
+        raw_xml = cdx.read_text(encoding="utf-8")
+        assert 'Display="WedgeBegin"' in raw_xml
+        cdx_flip.write_text(raw_xml.replace('Display="WedgeBegin"', 'Display="WedgedHashBegin"', 1), encoding="utf-8")
+        hit_stereo_diff = False
+        try:
+            cli.sync_spec_labels_from_cdxml(
+                copy.deepcopy(menthol), MENTHOL_SPEC, cdx_flip, out_dir=out, strict_gate=True, emit_numbered_preview=False
+            )
+        except SystemExit as se:
+            hit_stereo_diff = "[Stereo-Diff]" in str(se)
+        assert hit_stereo_diff, "Expected strict [Stereo-Diff] block when single diastereomer wedge is inverted!"
+    print("[PASS] test_draft_and_lock_numbering_mode_a (Mode A + [Stereo-Diff] wedge-flip block PASS)")
 
 
 def test_build_3d_mol_dft_chirality_and_autodiscovery() -> None:
@@ -415,6 +430,107 @@ def test_qc_pathway_decision_branches() -> None:
     print("[PASS] test_qc_pathway_decision_branches (6/6 stereochemistry routing cases PASS)")
 
 
+def test_cascade_rename_and_audit_p0_p1_regressions() -> None:
+    from docx import Document
+    from docx.oxml.ns import qn
+    from PIL import Image
+
+    menthol = json.loads(MENTHOL_SPEC.read_text(encoding="utf-8"))
+
+    # 1. Carbon P0-1: _cascade_rename_spec_labels MUST update string-typed hmbc_all/cosy/noesy_all, slash pos, ring_labels, & qc_results
+    sp_ren = copy.deepcopy(menthol)
+    sp_ren["qc_results"] = {
+        "contract_version": "1.0",
+        "dp4": {"completed": True, "winner_stereo_descriptor": "(1R*,3R*,4S*)-1a"},
+    }
+    rmap = {"2": "6", "6": "2", "3": "5", "5": "3", "3-OH": "5-OH"}
+    renamed = cli._cascade_rename_spec_labels(sp_ren, rmap)
+    row_c5 = next(r for r in renamed["rows"] if r["pos"] == "5" and r.get("dC") == 71.5)
+    assert "C-6" in row_c5["hmbc_all"] and "C-3" in row_c5["hmbc_all"] and "C-5" not in row_c5["hmbc_all"], (
+        f"Stale string hmbc_all after rename: {row_c5['hmbc_all']}"
+    )
+    assert "H2-6" in row_c5["cosy"] and "H-3a" in row_c5["noesy_all"], f"Stale cosy/noesy_all: {row_c5}"
+    assert renamed["qc_results"]["dp4"]["winner_stereo_descriptor"] == "(1R*,5R*,4S*)-1a"
+    with tempfile.TemporaryDirectory(prefix="nmr_ren_") as td:
+        rep_r = cli.cmd_validate(renamed, Path(td), strict_exit=True)
+        assert rep_r["ok"] is True
+
+    # 2. Carbon P1-1: J-parser broadened multiplets, overlapped, locants, and 3J/4J prefixes
+    assert cli._parse_dh_j_constants("5.42, d (15.8, overlapped)") == [15.8]
+    assert cli._parse_dh_j_constants("5.42, dtq (15.4, 7.0, 1.5)") == [15.4, 7.0, 1.5]
+    assert cli._parse_dh_j_constants("5.42 (1H, d, J = 9.2 Hz, overlapped with H-16)") == [9.2]
+    assert cli._parse_dh_j_constants("5.42 (1H, dd, 3J = 9.5 Hz, 4J = 1.8 Hz)") == [9.5, 1.8]
+
+    # 3. Carbon P0-4 & P1-5: Zero-NOESY bypass, 1-unassigned epimer, and UV-transparent nitrile/sulfone
+    dummy_p = Path("dummy_spec.json")
+    sp_no_noesy = {
+        "compound_id": "K0", "formula": "C8H12O",
+        "smiles": "O=[C:1]1[CH2:2][C@@H:3]2[CH2:4][CH2:5][C@@H:6]1[CH2:7][CH2:8]2",
+        "atom_map_to_label": {str(i): str(i) for i in range(1, 9)},
+        "solvent": "CDCl3", "fig1b_noesy": [],
+    }
+    assert cli._recommend_qc_pathway(sp_no_noesy, dummy_p)["route"] == "flexible_or_uncovered_choice"
+
+    sp_1_un = {
+        "compound_id": "K1U", "formula": "C10H18O",
+        "smiles": "[CH3:7][C@@H:1]1[CH2:6][CH2:5][CH:4]([CH:8]([CH3:9])[CH3:10])[C:3](=[O:11])[CH2:2]1",
+        "atom_map_to_label": {str(i): str(i) for i in range(1, 12)},
+        "solvent": "CDCl3", "fig1b_noesy": [],
+    }
+    assert cli._recommend_qc_pathway(sp_1_un, dummy_p)["route"] == "dp4_required"
+
+    sp_nitrile = {
+        "compound_id": "CN1", "formula": "C8H13N",
+        "smiles": "[N:8]#[C:7][C@@H:1]1[CH2:2][CH2:3][C@@H:4]([CH3:9])[CH2:5][CH2:6]1",
+        "atom_map_to_label": {str(i): str(i) for i in range(1, 10)},
+        "solvent": "CDCl3", "fig1b_noesy": [{"h1": "H-1", "h2": "H-4", "atom1": "1", "atom2": "4", "category": "beta"}],
+    }
+    assert cli._recommend_qc_pathway(sp_nitrile, dummy_p)["route"] == "rigid_no_chromophore"
+
+    # 4. Helium P0-3 & P1-8 & Carbon P1-2: None inside all_isomers_prob_pct, bad sum, and explicit null atom_map_to_label
+    mol_null, _ = cli.build_labeled_mol({"smiles": "[CH4:1]", "atom_map_to_label": None})
+    assert mol_null.GetNumAtoms() == 1
+    sp_bad_p = copy.deepcopy(menthol)
+    sp_bad_p["qc_results"] = {
+        "contract_version": "1.0",
+        "dp4": {"completed": True, "all_isomers_prob_pct": {"iso1": None, "iso2": 99.0}},
+    }
+    w_bad, _ = cli._validate_spec_v2_contract(sp_bad_p, cli.build_labeled_mol(menthol)[0])
+    assert any("got None" in w for w in w_bad), f"Expected None rejection in all_isomers_prob_pct, got: {w_bad}"
+
+    # 5. Helium P1-5, P1-6 & Carbon P1-4: OOXML tblBorders before tblLook, tblGrid widths, tall figure clamp, mirror cosine label
+    preset = json.loads((CURATOR_SCRIPTS.parent / "references" / "style_presets.json").read_text(encoding="utf-8"))["JACS风"]
+    with tempfile.TemporaryDirectory(prefix="nmr_ooxml_") as td:
+        td_p = Path(td)
+        tall_fig = td_p / "Fig_ECD_tall.png"
+        Image.new("RGB", (400, 1200), (240, 240, 240)).save(tall_fig)  # tall 1:3 portrait PNG
+        sp_mir = copy.deepcopy(menthol)
+        sp_mir["spec_schema_version"] = "2.0"
+        sp_mir["qc_results"] = {
+            "contract_version": "1.0",
+            "ecd": {
+                "completed": True,
+                "assigned_enantiomer": "enantiomer",
+                "assigned_stereo_descriptor": "(1S,3S,4R)-1",
+                "cosine_similarity": -0.923,
+                "fig_mirror_png": str(tall_fig),
+            },
+        }
+        dx_p = cli.cmd_build_word(sp_mir, td_p / "out", "JACS风", preset)
+        d = Document(str(dx_p))
+        qc_tbl = d.tables[-1]
+        pr_tags = [el.tag.split("}")[-1] for el in qc_tbl._tbl.tblPr]
+        assert "tblBorders" in pr_tags and "tblLayout" in pr_tags
+        if "tblLook" in pr_tags:
+            assert pr_tags.index("tblBorders") < pr_tags.index("tblLook"), f"Bad OOXML tblPr order: {pr_tags}"
+        grid_ws = [int(gc.get(qn("w:w"))) for gc in qc_tbl._tbl.tblGrid]
+        assert grid_ws == [1300, 2800, 1000, 1100, 1000, 2100], f"Bad tblGrid widths: {grid_ws}"
+        assert "0.923 (mirror)" in qc_tbl.rows[1].cells[2].text
+        # Embedded tall portrait image must be height-clamped <= 4.65 inches!
+        assert d.inline_shapes[0].height / 914400.0 <= 4.65
+    print("[PASS] test_cascade_rename_and_audit_p0_p1_regressions (ALL dual-audit P0/P1 counterexamples PASS)")
+
+
 def main() -> int:
     test_version_alignment()
     test_j_parser_parity()
@@ -424,7 +540,8 @@ def main() -> int:
     test_build_3d_mol_dft_chirality_and_autodiscovery()
     test_build_word_unified_qc_si_and_seq_fields()
     test_qc_pathway_decision_branches()
-    print("\nALL np-nmr-suite Phase 0+1+2+3-pre regression tests PASSED!")
+    test_cascade_rename_and_audit_p0_p1_regressions()
+    print("\nALL np-nmr-suite Post-Dual-Audit regression tests PASSED!")
     return 0
 
 

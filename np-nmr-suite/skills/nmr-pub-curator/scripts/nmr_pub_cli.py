@@ -29,9 +29,13 @@ Subcommands:
 from __future__ import annotations
 
 import os
-# Respect local CPU concurrency cap <= 4 (prevents full-core thermal/power spikes)
+# Hard-cap local CPU concurrency <= 4 (prevents full-core thermal/power spikes even if parent shell sets >4)
 for _ev in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ.setdefault(_ev, "2")
+    try:
+        _cur_n = int(os.environ.get(_ev, "2"))
+    except ValueError:
+        _cur_n = 2
+    os.environ[_ev] = str(min(max(_cur_n, 1), 4))
 
 import argparse
 import base64
@@ -161,7 +165,7 @@ def build_labeled_mol(spec: dict) -> tuple[Chem.Mol, dict[str, int]]:
     mol = Chem.MolFromSmiles(spec["smiles"])
     if mol is None:
         raise SystemExit(f"ERROR: Invalid SMILES in spec: {spec['smiles']}")
-    amap_dict = spec.get("atom_map_to_label", {})
+    amap_dict = spec.get("atom_map_to_label") or {}
     lbl_to_idx: dict[str, int] = {}
     auto_c = 1
     for at in mol.GetAtoms():
@@ -182,7 +186,7 @@ def build_labeled_mol(spec: dict) -> tuple[Chem.Mol, dict[str, int]]:
     return mol, lbl_to_idx
 
 
-def parse_cif_to_mol(cif_path: str) -> tuple[Chem.Mol, list[str]]:
+def parse_cif_to_mol(cif_path: str, formal_charge: int = 0) -> tuple[Chem.Mol, list[str]]:
     txt = Path(cif_path).read_text(encoding="latin1")
     gv = lambda k: float(re.search(rf"^{k}\s+([0-9.\-]+)", txt, re.M).group(1).split("(")[0])
     a, b, c = gv("_cell_length_a"), gv("_cell_length_b"), gv("_cell_length_c")
@@ -228,13 +232,14 @@ def parse_cif_to_mol(cif_path: str) -> tuple[Chem.Mol, list[str]]:
         for k in kept_labels
     ]
     mol_main = Chem.MolFromXYZBlock("\n".join(xyz_main))
-    rdDetermineBonds.DetermineBonds(mol_main, charge=0)
+    rdDetermineBonds.DetermineBonds(mol_main, charge=formal_charge)
     return mol_main, kept_labels
 
 
 def build_3d_mol(spec: dict, fast_3d: bool = False) -> tuple[Chem.Mol, list[str], dict[str, int], str]:
     """3-Tier 3D conformer loader: .cif > .mol/.sdf/.xyz (incl. spec_v2 qc_results.dft_3d_conformer) > RDKit ETKDGv3 + MMFF94."""
     mol_ref, _ = build_labeled_mol(spec)
+    ref_charge = int(Chem.GetFormalCharge(mol_ref))
     p3d = spec.get("structure_3d_path")
     prov_override = spec.get("conformer_source_note")
     # spec_v2 auto-discovery: if structure_3d_path is absent or missing, check qc_results.dft_3d_conformer (prefer .mol over .xyz)
@@ -250,11 +255,11 @@ def build_3d_mol(spec: dict, fast_3d: bool = False) -> tuple[Chem.Mol, list[str]
     if p3d and os.path.isfile(p3d):
         ext = Path(p3d).suffix.lower()
         if ext == ".cif":
-            mol_h, atom_names = parse_cif_to_mol(p3d)
+            mol_h, atom_names = parse_cif_to_mol(p3d, formal_charge=ref_charge)
             prov = prov_override or "single-crystal X-ray conformer"
         elif ext == ".xyz":
             mol_h = Chem.MolFromXYZBlock(Path(p3d).read_text(encoding="utf-8", errors="ignore"))
-            rdDetermineBonds.DetermineBonds(mol_h, charge=0)
+            rdDetermineBonds.DetermineBonds(mol_h, charge=ref_charge)
             atom_names = [
                 (f"{a.GetSymbol()}{a.GetIdx()+1}" if len(f"{a.GetSymbol()}{a.GetIdx()+1}") <= 4 else f"{a.GetSymbol()[:1]}{a.GetIdx()+1}")
                 for a in mol_h.GetAtoms()
@@ -280,17 +285,37 @@ def build_3d_mol(spec: dict, fast_3d: bool = False) -> tuple[Chem.Mol, list[str]
             pass
         mol_no_h = Chem.RemoveHs(mol_h)
         Chem.AssignStereochemistry(mol_no_h, cleanIt=True, force=True)
-        matches = mol_no_h.GetSubstructMatches(mol_ref, uniquify=True, useChirality=True)
+        matches = list(mol_no_h.GetSubstructMatches(mol_ref, uniquify=False, useChirality=True, maxMatches=256))
         if not matches:
-            matches = mol_no_h.GetSubstructMatches(mol_ref, uniquify=True, useChirality=False)
+            matches = list(mol_no_h.GetSubstructMatches(mol_ref, uniquify=False, useChirality=False, maxMatches=256))
             if not matches:
                 raise SystemExit("ERROR: 3D structure topology does not match spec['smiles']!")
             print(
                 f"[3D-STEREO-ADVISORY] 3D conformer '{Path(p3d).name}' matched topology only (useChirality=False); "
                 f"verify whether spec['smiles'] has unassigned centers or opposite enantiomer vs 3D file."
             )
-        match = matches[0]
         heavy_indices = [i for i, a in enumerate(mol_h.GetAtoms()) if a.GetAtomicNum() != 1]
+        # When molecule has topological automorphisms (e.g. gem-dimethyls), pick the match minimizing NOESY distance violations!
+        match = matches[0]
+        if len(matches) > 1 and spec.get("fig1b_noesy") and mol_h.GetNumConformers() > 0:
+            conf_3d = mol_h.GetConformer()
+            noesy_lbl_pairs = [
+                (_norm_nmr_lbl(it.get("atom1", "")), _norm_nmr_lbl(it.get("atom2", "")))
+                for it in spec.get("fig1b_noesy", [])
+                if it.get("atom1") and it.get("atom2")
+            ]
+            ref_lbls = [_norm_nmr_lbl(mol_ref.GetAtomWithIdx(ri).GetProp("jnp")) for ri in range(mol_ref.GetNumAtoms())]
+            def _auto_noesy_pen(mt: tuple[int, ...]) -> float:
+                l2h = {ref_lbls[ri]: heavy_indices[h_no_i] for ri, h_no_i in enumerate(mt)}
+                pen = 0.0
+                for l1, l2 in noesy_lbl_pairs:
+                    if l1 in l2h and l2 in l2h:
+                        p1 = conf_3d.GetAtomPosition(l2h[l1])
+                        p2 = conf_3d.GetAtomPosition(l2h[l2])
+                        d_cc = math.dist((p1.x, p1.y, p1.z), (p2.x, p2.y, p2.z))
+                        pen += max(0.0, d_cc - 4.5)
+                return pen
+            match = min(matches, key=_auto_noesy_pen)
         jnp_to_3d_heavy = {}
         for ref_i, h_no_i in enumerate(match):
             lbl = mol_ref.GetAtomWithIdx(ref_i).GetProp("jnp")
@@ -826,28 +851,34 @@ def _audit_stereo_and_chem_gates(
 
 
 _J_MULT_INSIDE_RE = re.compile(
-    r"(?:\bJ\b|Hz|\b(?:dddd|ddd|ddt|ddq|dd|dt|dq|td|tq|qd|qt|septd|sept|quint|d|t|q)\b)",
+    r"(?:\bJ\b|Hz|\b(?:sext(?:et)?|sept[dt]?|quint(?:et)?|pent|hept|ABq|[dtq]{1,5})\b)",
     re.IGNORECASE,
 )
 _J_MULT_PREFIX_RE = re.compile(
-    r"\b(?:dddd|ddd|ddt|ddq|dd|dt|dq|td|tq|qd|qt|septd|sept|quint|d|t|q)\s*,?\s*$",
+    r"\b(?:sext(?:et)?|sept[dt]?|quint(?:et)?|pent|hept|ABq|[dtq]{1,5})\s*,?\s*$",
     re.IGNORECASE,
 )
-_J_NON_COUPLING_RE = re.compile(r"\b(?:overlap(?:ped)?|br\s*s|br\s*m|multiplet|m)\b", re.IGNORECASE)
+_J_NON_COUPLING_RE = re.compile(r"\b(?:br\s*s|br\s*m|multiplet|m)\b", re.IGNORECASE)
+_J_OVERLAP_WITH_RE = re.compile(r"\boverlap(?:ped)?(?:\s+with\s+[A-Za-z0-9'′’\-]+)?\b", re.IGNORECASE)
+_J_ATOM_LOCANT_RE = re.compile(r"\b(?:H[23]?|C|Me)-\d+[′’']?[abαβ]?\b", re.IGNORECASE)
+_J_COUPLING_ORD_RE = re.compile(r"\b[1-5]\s*J(?:_[A-Za-z0-9]+|[A-Za-z]{2})?\b")
 
 
 def _parse_dh_j_constants(dh_text: object) -> list[float]:
-    """Parse 1H-1H J coupling constants (1.0..22.0 Hz) from JNP ('d (15.8)') or JMC ('(1H, d, J = 15.8 Hz)') dH strings."""
+    """Parse 1H-1H J coupling constants (1.0..22.0 Hz) from JNP ('d (15.8)', 'dtq (15.4, 7.0, 1.5)') or JMC ('(1H, d, J = 15.8 Hz)') dH strings."""
     s = str(dh_text or "")
     out: list[float] = []
     for m in re.finditer(r"\(([^()]+)\)", s):
         pb = m.group(1)
         prefix = s[: m.start()].rstrip()
-        has_inside = bool(_J_MULT_INSIDE_RE.search(pb))
-        has_prefix = bool(_J_MULT_PREFIX_RE.search(prefix)) and not bool(_J_NON_COUPLING_RE.search(pb))
+        pb_work = _J_OVERLAP_WITH_RE.sub(" ", pb)
+        pb_work = _J_ATOM_LOCANT_RE.sub(" ", pb_work)
+        pb_work = _J_COUPLING_ORD_RE.sub(" J ", pb_work)
+        has_inside = bool(_J_MULT_INSIDE_RE.search(pb_work))
+        has_prefix = bool(_J_MULT_PREFIX_RE.search(prefix)) and not bool(_J_NON_COUPLING_RE.search(pb_work))
         if not (has_inside or has_prefix):
             continue
-        pb_clean = re.sub(r"\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?", " ", pb)
+        pb_clean = re.sub(r"\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?", " ", pb_work)
         pb_clean = re.sub(r"\b\d+\s*[Hh]\b", " ", pb_clean)
         for num in re.findall(r"\d+(?:\.\d+)?", pb_clean):
             jv = float(num)
@@ -890,13 +921,16 @@ def _validate_spec_v2_contract(spec: dict, base_mol: Chem.Mol) -> tuple[list[str
     if cver is not None and str(cver) != "1.0":
         warns.append(f"[SpecContract] Unsupported qc_results.contract_version={cver!r} (expected '1.0').")
 
+    raw_base_m = Chem.MolFromSmiles(str(spec.get("smiles") or "")) if spec.get("smiles") else None
+    base_map_set = {a.GetAtomMapNum() for a in raw_base_m.GetAtoms() if a.GetAtomMapNum()} if raw_base_m is not None else set()
     m_base = Chem.Mol(base_mol)
     for a in m_base.GetAtoms():
         a.SetAtomMapNum(0)
     base_formula = str(spec.get("formula") or "").strip() or rdMolDescriptors.CalcMolFormula(m_base)
     base_conn = Chem.MolToSmiles(m_base, isomericSmiles=False, canonical=True)
+    base_iso = Chem.MolToSmiles(m_base, isomericSmiles=True, canonical=True)
 
-    def _chk_smi(tag: str, val: object) -> None:
+    def _chk_smi(tag: str, val: object, check_stereo_adv: bool = False) -> None:
         if not val:
             return
         if not isinstance(val, str):
@@ -906,6 +940,7 @@ def _validate_spec_v2_contract(spec: dict, base_mol: Chem.Mol) -> tuple[list[str
         if qm is None:
             warns.append(f"[SpecContract] {tag} is not a valid RDKit SMILES: {val!r}")
             return
+        q_maps = {a.GetAtomMapNum() for a in qm.GetAtoms() if a.GetAtomMapNum()}
         for a in qm.GetAtoms():
             a.SetAtomMapNum(0)
         qf = rdMolDescriptors.CalcMolFormula(qm)
@@ -914,12 +949,21 @@ def _validate_spec_v2_contract(spec: dict, base_mol: Chem.Mol) -> tuple[list[str
             warns.append(f"[SpecContract] {tag} formula mismatch: QC gives {qf}, spec expects {base_formula}!")
         elif qconn != base_conn:
             warns.append(f"[SpecContract] {tag} heavy-atom connectivity differs from spec['smiles'] (must only refine stereochemistry)!")
+        elif base_map_set and q_maps != base_map_set:
+            warns.append(f"[SpecContract] {tag} atom-map set mismatch (expected {len(base_map_set)} map numbers, got {len(q_maps)})!")
+        elif check_stereo_adv and Chem.MolToSmiles(qm, isomericSmiles=True, canonical=True) != base_iso:
+            advs.append(f"[SpecContract] spec['smiles'] stereochemistry differs from {tag} (e.g. --keep-smiles was used); verify 2D/3D consistency.")
 
-    def _chk_pct(tag: str, val: object) -> None:
+    def _chk_pct(tag: str, val: object, allow_none: bool = True) -> bool:
         if val is None:
-            return
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 100.0):
+            if not allow_none:
+                warns.append(f"[SpecContract] {tag} must be a finite number in [0, 100], got None.")
+                return False
+            return True
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not (math.isfinite(float(val)) and 0.0 <= float(val) <= 100.0):
             warns.append(f"[SpecContract] {tag}={val!r} must be a number in [0, 100].")
+            return False
+        return True
 
     dp4 = qc.get("dp4")
     if dp4 is not None:
@@ -936,9 +980,16 @@ def _validate_spec_v2_contract(spec: dict, base_mol: Chem.Mol) -> tuple[list[str
                 if not isinstance(all_p, dict):
                     warns.append("[SpecContract] 'qc_results.dp4.all_isomers_prob_pct' must be a dict.")
                 else:
+                    v_nums = []
                     for k, v in all_p.items():
-                        _chk_pct(f"qc_results.dp4.all_isomers_prob_pct[{k}]", v)
-            _chk_smi("qc_results.dp4.winner_smiles_mapped", dp4.get("winner_smiles_mapped"))
+                        if _chk_pct(f"qc_results.dp4.all_isomers_prob_pct[{k}]", v, allow_none=False):
+                            v_nums.append(float(v))
+                    if len(v_nums) >= 2 and len(v_nums) == len(all_p) and not (98.5 <= sum(v_nums) <= 101.5):
+                        warns.append(f"[SpecContract] qc_results.dp4.all_isomers_prob_pct sums to {sum(v_nums):.2f}% (expected ~100%).")
+                    win_k = dp4.get("winner_isomer_id")
+                    if win_k and all_p and str(win_k) not in {str(k) for k in all_p.keys()}:
+                        warns.append(f"[SpecContract] qc_results.dp4.winner_isomer_id={win_k!r} not in all_isomers_prob_pct keys.")
+            _chk_smi("qc_results.dp4.winner_smiles_mapped", dp4.get("winner_smiles_mapped"), check_stereo_adv=not bool(isinstance(qc.get("ecd"), dict) and qc["ecd"].get("completed")))
 
     ecd = qc.get("ecd")
     if ecd is not None:
@@ -949,10 +1000,10 @@ def _validate_spec_v2_contract(spec: dict, base_mol: Chem.Mol) -> tuple[list[str
             if ae is not None and ae not in ("primary", "enantiomer", "unassigned"):
                 warns.append(f"[SpecContract] Invalid qc_results.ecd.assigned_enantiomer={ae!r}.")
             cos_v = ecd.get("cosine_similarity")
-            if cos_v is not None and (isinstance(cos_v, bool) or not isinstance(cos_v, (int, float)) or not (-1.0 <= float(cos_v) <= 1.0)):
+            if cos_v is not None and (isinstance(cos_v, bool) or not isinstance(cos_v, (int, float)) or not (math.isfinite(float(cos_v)) and -1.0 <= float(cos_v) <= 1.0)):
                 warns.append(f"[SpecContract] qc_results.ecd.cosine_similarity={cos_v!r} must be in [-1.0, 1.0].")
             _chk_pct("qc_results.ecd.dft_lowest_boltzmann_pct", ecd.get("dft_lowest_boltzmann_pct"))
-            _chk_smi("qc_results.ecd.assigned_smiles_mapped", ecd.get("assigned_smiles_mapped"))
+            _chk_smi("qc_results.ecd.assigned_smiles_mapped", ecd.get("assigned_smiles_mapped"), check_stereo_adv=(ae in ("primary", "enantiomer")))
 
     d3d = qc.get("dft_3d_conformer")
     if d3d is not None:
@@ -2194,15 +2245,66 @@ def _cascade_rename_spec_labels(spec: dict, rename_map: dict[str, str]) -> dict:
             return f"{m.group(1)}{rmap[m.group(2)]}{m.group(3)}"
         return _map_atom_lbl(hlbl)
 
+    keys_sorted = sorted(rmap.keys(), key=lambda x: (-len(x), x))
+    key_pat = "|".join(re.escape(k).replace("'", "['′’]") for k in keys_sorted)
+    # Simultaneous regex for string NMR correlation lists ('C-2, C-4, H-5a, 8-OH' or bare locants '2, 4, 5')
+    corr_pref_re = re.compile(rf"(?<![A-Za-z0-9])(C-|H3-|H2-|H-|Me-|O-|N-|S-|OH-|NH-)({key_pat})([abαβ]?)(?![0-9'′’])")
+    corr_bare_re = re.compile(rf"(?<![A-Za-z0-9.\-])({key_pat})([abαβ]?)(?![0-9'′’])")
+    corr_suf_re = re.compile(rf"(?<![A-Za-z0-9])({key_pat})(-(OH|OMe|OCH3|NH2|NH|SH|OAc|Me))\b")
+
+    def _remap_corr_str(txt: str) -> str:
+        if not txt or txt.strip() in ("—", "-", "none", "None"):
+            return txt
+        def _r_pref(m):
+            pref, raw_k, sub = m.group(1), m.group(2), m.group(3)
+            use_p = "′" in raw_k
+            nk = rmap[norm(raw_k)]
+            return pref + (nk.replace("'", "′") if use_p else nk) + sub
+        def _r_suf(m):
+            raw_k, suf = m.group(1), m.group(2)
+            use_p = "′" in raw_k
+            nk = rmap[norm(raw_k)]
+            return (nk.replace("'", "′") if use_p else nk) + suf
+        # Process comma/semicolon-separated items cleanly so bare numbers in '2, 4, 5' also remap safely
+        parts_out = []
+        for seg in re.split(r"([,;])", txt):
+            if seg in (",", ";"):
+                parts_out.append(seg)
+                continue
+            s_out = corr_pref_re.sub(_r_pref, seg)
+            s_out = corr_suf_re.sub(_r_suf, s_out)
+            # Only apply bare-token remap when segment had no C-/H-/suffix prefix (e.g. bare '2' or '5a')
+            if s_out == seg and re.match(r"^\s*\d+['′’]?[abαβ]?(?:\s*\([^)]*\))?\s*$", seg):
+                s_out = corr_bare_re.sub(
+                    lambda m: (rmap[norm(m.group(1))].replace("'", "′") if "′" in m.group(1) else rmap[norm(m.group(1))]) + m.group(2),
+                    seg,
+                )
+            parts_out.append(s_out)
+        return "".join(parts_out)
+
+    def _remap_pos_field(pos_val: str) -> str:
+        if "/" in str(pos_val):
+            return "/".join(_map_atom_lbl(p.strip()) for p in str(pos_val).split("/"))
+        return _map_atom_lbl(pos_val)
+
     if isinstance(new_spec.get("atom_map_to_label"), dict):
         new_spec["atom_map_to_label"] = {k: _map_atom_lbl(v) for k, v in new_spec["atom_map_to_label"].items()}
 
+    if isinstance(new_spec.get("ring_labels"), dict):
+        new_spec["ring_labels"] = {
+            rk: [_map_atom_lbl(x) for x in rvals] if isinstance(rvals, list) else rvals
+            for rk, rvals in new_spec["ring_labels"].items()
+        }
+
     for row in new_spec.get("rows", []):
         if row.get("pos") is not None:
-            row["pos"] = _map_atom_lbl(row["pos"])
-        for fld in ("hmbc_all", "cosy"):
-            if isinstance(row.get(fld), list):
-                row[fld] = [_map_atom_lbl(x) for x in row[fld]]
+            row["pos"] = _remap_pos_field(row["pos"])
+        for fld in ("hmbc_all", "cosy", "noesy_all"):
+            val = row.get(fld)
+            if isinstance(val, list):
+                row[fld] = [_map_atom_lbl(x) for x in val]
+            elif isinstance(val, str):
+                row[fld] = _remap_corr_str(val)
 
     for fld in ("fig1a_cosy", "fig1a_hmbc", "hmbc_must_include", "hmbc_must_exclude"):
         if isinstance(new_spec.get(fld), list):
@@ -2229,11 +2331,22 @@ def _cascade_rename_spec_labels(spec: dict, rename_map: dict[str, str]) -> dict:
                 if k in item and isinstance(item[k], str):
                     item[k] = _map_h_lbl(item[k])
 
+    # Remap stereo descriptor locants inside qc_results (e.g. '(1R*,3R*,4S*)-1a') if present
+    if isinstance(new_spec.get("qc_results"), dict):
+        st_loc_re = re.compile(rf"(?<=[(,])({key_pat})([RSrs]\*?)")
+        def _remap_st_desc(desc_s: str) -> str:
+            return st_loc_re.sub(
+                lambda m: (rmap[norm(m.group(1))].replace("'", "′") if "′" in m.group(1) else rmap[norm(m.group(1))]) + m.group(2),
+                desc_s,
+            )
+        for qk, fk in (("dp4", "winner_stereo_descriptor"), ("ecd", "assigned_stereo_descriptor")):
+            blk = new_spec["qc_results"].get(qk)
+            if isinstance(blk, dict) and isinstance(blk.get(fk), str):
+                blk[fk] = _remap_st_desc(blk[fk])
+
     # Simultaneous regex update in elucidation_paragraphs (longest-first keys prevent '1' clobbering '14')
     if isinstance(new_spec.get("elucidation_paragraphs"), list):
-        keys_sorted = sorted(rmap.keys(), key=lambda x: (-len(x), x))
-        key_pat = "|".join(re.escape(k).replace("'", "['′]") for k in keys_sorted)
-        para_re = re.compile(rf"(?<![A-Za-z0-9])(C-|H3-|H2-|H-)({key_pat})(?![0-9'′])")
+        para_re = re.compile(rf"(?<![A-Za-z0-9])(C-|H3-|H2-|H-)({key_pat})(?![0-9'′’])")
         def _repl(m):
             pref, raw_k = m.group(1), m.group(2)
             use_prime = "′" in raw_k
@@ -2440,7 +2553,6 @@ def sync_spec_labels_from_cdxml(
     mol_ref = Chem.MolFromSmiles(spec["smiles"])
     if mol_ref is None:
         raise SystemExit("ERROR [Numbering-Gate]: Invalid 'smiles' in spec.json.")
-    Chem.AssignStereochemistry(mol_ref, cleanIt=True, force=True)
     amap = spec.get("atom_map_to_label", {})
     ref_jnp: dict[int, str] = {}
     for at in mol_ref.GetAtoms():
@@ -2448,6 +2560,8 @@ def sync_spec_labels_from_cdxml(
         if am and str(am) in amap:
             ref_jnp[at.GetIdx()] = _norm_nmr_lbl(str(amap[str(am)]))
         at.SetAtomMapNum(0)
+    # CRITICAL: clear AtomMapNum BEFORE AssignStereochemistry / CIP labeling (atom maps perturb RDKit CIP priority!)
+    Chem.AssignStereochemistry(mol_ref, cleanIt=True, force=True)
 
     # Gate 0b: Structure-Diff skeletal connectivity check
     matches = m_cdx.GetSubstructMatches(mol_ref, uniquify=False, maxMatches=512)
@@ -2465,17 +2579,44 @@ def sync_spec_labels_from_cdxml(
     heavy_nbrs = diag.get("heavy_nbrs", {})
     med_bl = float(diag.get("median_bond_len", 14.4))
 
-    ref_cip = {a.GetIdx(): a.GetProp("_CIPCode") for a in mol_ref.GetAtoms() if a.HasProp("_CIPCode")}
-    cdx_cip = {a.GetIdx(): a.GetProp("_CIPCode") for a in m_cdx.GetAtoms() if a.HasProp("_CIPCode")}
+    try:
+        ref_cip = dict(Chem.FindMolChiralCenters(mol_ref, includeUnassigned=False, useLegacyImplementation=False))
+        cdx_cip = dict(Chem.FindMolChiralCenters(m_cdx, includeUnassigned=False, useLegacyImplementation=False))
+    except Exception:
+        ref_cip = {a.GetIdx(): a.GetProp("_CIPCode") for a in mol_ref.GetAtoms() if a.HasProp("_CIPCode")}
+        cdx_cip = {a.GetIdx(): a.GetProp("_CIPCode") for a in m_cdx.GetAtoms() if a.HasProp("_CIPCode")}
     scored = []
     for mi, mt in enumerate(matches):
         ch_ok = sum(1 for ri, ci in enumerate(mt) if ri in ref_cip and ci in cdx_cip and ref_cip[ri] == cdx_cip[ci])
         ch_bad = sum(1 for ri, ci in enumerate(mt) if ri in ref_cip and ci in cdx_cip and ref_cip[ri] != cdx_cip[ci])
         unchanged_hits = sum(1 for ri, ci in enumerate(mt) if ci in hint_by_cdx_idx and ref_jnp.get(ri) == hint_by_cdx_idx[ci])
-        scored.append((100 * (ch_ok - ch_bad) + 10 * unchanged_hits, ch_ok, unchanged_hits, -mi, mt))
+        scored.append((100 * (ch_ok - ch_bad) + 10 * unchanged_hits, ch_ok, unchanged_hits, -mi, mt, ch_bad))
     scored.sort(reverse=True)
     best_match = scored[0][4]
     best_unchanged = scored[0][2]
+    best_ch_bad = scored[0][5]
+    if best_ch_bad > 0:
+        bad_centers = [
+            f"C-{ref_jnp.get(ri, ri+1)}(spec={ref_cip[ri]}, cdxml={cdx_cip[ci]})"
+            for ri, ci in enumerate(best_match)
+            if ri in ref_cip and ci in cdx_cip and ref_cip[ri] != cdx_cip[ci]
+        ]
+        # Allow pure exact enantiomer only as explicit advisory; block inverted diastereomer wedges in strict_gate!
+        n_both = sum(1 for ri, ci in enumerate(best_match) if ri in ref_cip and ci in cdx_cip)
+        if n_both >= 2 and best_ch_bad == n_both:
+            print(
+                f"[Stereo-Diff ADVISORY]: '{cdxml_path.name}' encodes the exact enantiomer of spec['smiles'] "
+                f"({best_ch_bad}/{n_both} centers inverted: {', '.join(bad_centers[:6])})."
+            )
+        else:
+            err_st = (
+                f"ERROR [Stereo-Diff]: User CDXML '{cdxml_path.name}' has {best_ch_bad} inverted stereocenter(s) "
+                f"vs spec['smiles']: {', '.join(bad_centers[:8])}!\n"
+                f"  Fix the wedge/dash bond(s) in ChemDraw (or update spec['smiles']) before locking structure."
+            )
+            if strict_gate:
+                raise SystemExit(err_st)
+            print(err_st)
 
     cid = str(spec.get("compound_id", "compound"))
     sid = safe_id(cid)
@@ -2608,6 +2749,9 @@ def sync_spec_labels_from_cdxml(
         return spec, None, num_cdx_out, num_png_out
 
     new_spec = _cascade_rename_spec_labels(spec, rename_map)
+    # Validate cascaded spec BEFORE persisting *_spec_v2.json to disk (zero broken spec writes!)
+    val_tmp_dir = out_dir if out_dir is not None else Path(tempfile.gettempdir()) / "antigravity_nmr_cache" / "validate"
+    cmd_validate(new_spec, val_tmp_dir, strict_exit=strict_gate)
     # Save new versioned spec (never overwrite source!)
     save_root = spec_path.parent if spec_path and spec_path.parent.is_dir() else (out_dir or cdxml_path.parent)
     base_stem = re.sub(r"_v\d+$", "", spec_path.stem) if spec_path else f"{sid}_spec"
@@ -4593,7 +4737,7 @@ def cmd_build_word(
     ar(p_h, "Results and Discussion — Structure Elucidation", b=True, sz=11)
 
     _MISSING_PH_RE = re.compile(
-        r"(\[\.{3}\]|\[pending[^\]]*\]|\[xxx[^\]]*\]|\[±xx[^\]]*\]|\[appearance\]|\[0\.10\]|\[xxxx[^\]]*\]|\[FILL:[^\]]*\]|\[TBD[^\]]*\]|\[x\])",
+        r"(\[\.{3}\]|\[pending[^\]]*\]|\[x{2,}[^\]]*\]|\[±x+[^\]]*\]|\[appearance\]|\[0\.10\]|\[FILL:[^\]]*\]|\[TBD[^\]]*\]|\[x\])",
         re.IGNORECASE,
     )
 
@@ -4615,20 +4759,25 @@ def cmd_build_word(
             _ar_chem_smart_blue(p, para_txt, col=BLUE)
     else:
         # Auto-generate crisp journal scaffold strictly from validated single-source data (ZERO fabricated numbers!)
-        hr = spec.get("hresims", {})
+        hr = spec.get("hresims") or {}
         c_rows = [r for r in spec["rows"] if r.get("dC") is not None]
         n_c = sum(1 for r in c_rows if r.get("ctype") == "C")
         n_ch = sum(1 for r in c_rows if r.get("ctype") == "CH")
         n_ch2 = sum(1 for r in c_rows if r.get("ctype") == "CH2")
         n_ch3 = sum(1 for r in c_rows if r.get("ctype") == "CH3")
         p1 = doc.add_paragraph(); p1.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p1.paragraph_format.first_line_indent = Cm(0.75)
-        app_str = spec.get("physical_data", {}).get("appearance", "[appearance]")
+        app_str = (spec.get("physical_data") or {}).get("appearance", "[appearance]")
         _ar_chem_smart_blue(p1, f"Compound {cid} was obtained as {app_str}. Its molecular formula was established as {spec['formula']} ", col=BLUE)
         if hr.get("obs"):
             _ar_chem_smart_blue(p1, f"by HRESIMS (m/z {hr['obs']} {hr.get('adduct','[M + H]+')}, calcd for {hr.get('formula_ion','')}, {hr.get('calc','')}), ", col=BLUE)
         _ar_chem_smart_blue(p1, f"corresponding to {spec.get('ihd','[x]')} indices of hydrogen deficiency and {spec.get('rings','[x]')} ring(s). ", col=BLUE)
         _ar_chem_smart_blue(p1, f"Analysis of the 1D and 2D NMR data (Table 1, {spec['solvent']}) revealed {len(c_rows)} carbon resonances comprising {n_c} nonprotonated carbons, {n_ch} methines, {n_ch2} methylenes, and {n_ch3} methyl groups. ", col=BLUE)
-        _ar_chem_smart_blue(p1, f"The planar connectivity was unambiguously assembled from {len(spec['fig1a_cosy'])} 1H–1H COSY spin-system bonds and {len(spec['fig1a_hmbc'])} key HMBC correlations (Figure 1A), while the relative configuration was established from {len(spec['fig1b_noesy'])} diagnostic NOESY correlations mapped onto the {prov} (Figure 1B).", col=BLUE)
+        noesy_tail = (
+            f"while the relative configuration was established from {len(spec['fig1b_noesy'])} diagnostic NOESY correlations mapped onto the {prov} (Figure 1B)."
+            if spec.get("fig1b_noesy")
+            else f"and its 3D geometry is depicted using the {prov} (Figure 1B)."
+        )
+        _ar_chem_smart_blue(p1, f"The planar connectivity was unambiguously assembled from {len(spec['fig1a_cosy'])} 1H–1H COSY spin-system bonds and {len(spec['fig1a_hmbc'])} key HMBC correlations (Figure 1A), {noesy_tail}", col=BLUE)
 
     # Auto-append deterministic Quantum-Chemistry Configuration Summary paragraph when spec_v2 qc_results is present
     qc_res = spec.get("qc_results") if isinstance(spec.get("qc_results"), dict) else None
@@ -4639,8 +4788,8 @@ def cmd_build_word(
         re.search(r"DP4\+.{0,100}\d+(?:\.\d+)?\s*%", existing_prose_blob, re.IGNORECASE)
     )
     has_completed_ecd_prose = bool(
-        re.search(r"(?:TD-DFT\s+)?ECD.{0,120}(?:assign(?:ed)?|confirm(?:ed)?|establish(?:ed)?|cosine\s+similarity)", existing_prose_blob, re.IGNORECASE)
-        and not re.search(r"(?:pending|to\s+be\s+determined|future)\s+(?:TD-DFT\s+)?ECD", existing_prose_blob, re.IGNORECASE)
+        re.search(r"(?:TD-DFT\s+)?ECD.{0,120}(?:was\s+assigned|were\s+assigned|confirmed|established|cosine\s+similarity\s*=)", existing_prose_blob, re.IGNORECASE)
+        and not re.search(r"(?:pending|will\s+be|to\s+be\s+determined|planned|future).{0,40}(?:TD-DFT\s+)?ECD", existing_prose_blob, re.IGNORECASE)
     )
 
     def _fmt_qc_level(raw_lvl: object) -> str:
@@ -4938,14 +5087,14 @@ def cmd_build_word(
     exp_title = "Experimental Section — Spectroscopic & Crystallographic Data" if spec.get("xray_data") else "Experimental Section — Spectroscopic Data"
     ar(p_eh, exp_title, b=True, sz=11)
     p_ex = doc.add_paragraph(); p_ex.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p_ex.paragraph_format.first_line_indent = Cm(0.75)
-    pd = spec.get("physical_data", {})
+    pd = spec.get("physical_data") or {}
     ar(p_ex, f"Compound {cid}: ", b=True, it=True, sz=10)
     _ar_chem_smart_blue(
         p_ex,
         f"{pd.get('appearance','[appearance]')}; mp {pd.get('mp','[xxx–xxx]')} °C; [α]25_D {pd.get('opt_rot','[±xx.x] (c [0.10], MeOH)')}; UV (MeOH) λmax (log ε) {pd.get('uv','[xxx (x.xx)]')} nm; IR νmax {pd.get('ir','[xxxx, xxxx]')} cm−1; 1H NMR ({spec['freq_h_mhz']} MHz, {spec['solvent']}) and 13C NMR ({spec['freq_c_mhz']} MHz, {spec['solvent']}) data, see Table 1",
         sz=10, col=BLUE,
     )
-    hr = spec.get("hresims", {})
+    hr = spec.get("hresims") or {}
     if hr.get("obs"):
         iso_note = f" and {hr['isotope_peak']}" if hr.get("isotope_peak") else ""
         _ar_chem_smart_blue(p_ex, f"; HRESIMS m/z {hr['obs']} {hr.get('adduct','[M + H]+')} (calcd for {hr.get('formula_ion','')}, {hr.get('calc','')}){iso_note}.", sz=10, col=BLUE)
@@ -4992,12 +5141,31 @@ def cmd_build_word(
             qt.alignment = WD_TABLE_ALIGNMENT.CENTER
             qt.autofit = False
             qt_pr = qt._tbl.tblPr
+            for tag_rm in ("w:tblW", "w:jc", "w:tblBorders", "w:tblLayout", "w:tblCellMar"):
+                for old_el in qt_pr.findall(qn(tag_rm)):
+                    qt_pr.remove(old_el)
+            q_w = OxmlElement("w:tblW"); q_w.set(qn("w:w"), str(sum(col_ws))); q_w.set(qn("w:type"), "dxa")
+            q_jc = OxmlElement("w:jc"); q_jc.set(qn("w:val"), "center")
             qt_borders = OxmlElement("w:tblBorders")
             for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
                 be = OxmlElement(f"w:{edge}")
                 be.set(qn("w:val"), "nil")
                 qt_borders.append(be)
-            qt_pr.append(qt_borders)
+            q_lay = OxmlElement("w:tblLayout"); q_lay.set(qn("w:type"), "fixed")
+            q_mar = OxmlElement("w:tblCellMar")
+            for sd_k, sd_v in (("top", "0"), ("left", "72"), ("bottom", "0"), ("right", "72")):
+                me = OxmlElement(f"w:{sd_k}"); me.set(qn("w:w"), sd_v); me.set(qn("w:type"), "dxa"); q_mar.append(me)
+            q_look = qt_pr.find(qn("w:tblLook"))
+            for ins_el in (q_w, q_jc, qt_borders, q_lay, q_mar):
+                if q_look is not None:
+                    q_look.addprevious(ins_el)
+                else:
+                    qt_pr.append(ins_el)
+            q_grid = qt._tbl.tblGrid
+            for old_gc in list(q_grid):
+                q_grid.remove(old_gc)
+            for w_d in col_ws:
+                gc_el = OxmlElement("w:gridCol"); gc_el.set(qn("w:w"), str(w_d)); q_grid.append(gc_el)
             for r_i, row_obj in enumerate(qt.rows):
                 tr_pr = row_obj._tr.get_or_add_trPr()
                 if r_i == 0:
@@ -5015,7 +5183,7 @@ def cmd_build_word(
                     )
                     cp = _fmt_cell_p(cell_obj, WD_ALIGN_PARAGRAPH.CENTER)
                     txt_val = headers[c_i] if r_i == 0 else data_rows[r_i - 1][c_i]
-                    ar(cp, str(txt_val), b=(r_i == 0), sz=8.5, col=BLUE)
+                    ar(cp, str(txt_val), b=(r_i == 0), sz=8.5, col=(None if r_i == 0 else BLUE))
 
         doc.add_page_break()
         p_qh = doc.add_paragraph(); p_qh.paragraph_format.space_before = Pt(0); p_qh.paragraph_format.space_after = Pt(6)
@@ -5053,7 +5221,8 @@ def cmd_build_word(
             for k_iso, v_prob in all_probs.items():
                 mark = " (winner)" if str(k_iso) == win_id_q else ""
                 desc_c = (dp4_q.get("winner_stereo_descriptor") or dp4_q.get("winner_label") or str(k_iso)) if str(k_iso) == win_id_q else str(k_iso)
-                dp4_rows.append([f"{k_iso}{mark}", desc_c, f"{float(v_prob):.2f}%", str(dp4_q.get("energy_scheme") or "—")])
+                p_txt = f"{float(v_prob):.2f}%" if (isinstance(v_prob, (int, float)) and not isinstance(v_prob, bool) and math.isfinite(float(v_prob))) else "—"
+                dp4_rows.append([f"{k_iso}{mark}", desc_c, p_txt, str(dp4_q.get("energy_scheme") or "—")])
             if not dp4_rows:
                 dp4_rows.append([
                     win_id_q or "—",
@@ -5073,10 +5242,18 @@ def cmd_build_word(
             p_tcap2.paragraph_format.keep_with_next = True
             ar(p_tcap2, "Table S", b=True, sz=9.5); _add_word_seq(p_tcap2, "TableS", 9.5)
             ar_chem(p_tcap2, f". Summary of TD-DFT ECD Calculation Parameters and Match Metrics for {cid}.", b=True, sz=9.5)
+            cos_raw = ecd_q.get("cosine_similarity")
+            if cos_raw is not None and not isinstance(cos_raw, bool) and math.isfinite(float(cos_raw)):
+                if str(ecd_q.get("assigned_enantiomer") or "") == "enantiomer" and float(cos_raw) < 0.0:
+                    cos_disp = f"{abs(float(cos_raw)):.3f} (mirror)"
+                else:
+                    cos_disp = f"{float(cos_raw):.3f}"
+            else:
+                cos_disp = "—"
             ecd_rows = [[
                 str(ecd_q.get("assigned_enantiomer") or "—"),
                 str(ecd_q.get("assigned_stereo_descriptor") or "—"),
-                f"{float(ecd_q['cosine_similarity']):.3f}" if ecd_q.get("cosine_similarity") is not None else "—",
+                cos_disp,
                 f"{float(ecd_q['energy_shift_ev']):+.2f}" if ecd_q.get("energy_shift_ev") is not None else "—",
                 f"{float(ecd_q['sigma_ev']):.2f}" if ecd_q.get("sigma_ev") is not None else "—",
                 str(ecd_q.get("dft_lowest_conformer_id") or "—") + (f" ({ecd_q['dft_lowest_boltzmann_pct']}%)" if ecd_q.get("dft_lowest_boltzmann_pct") is not None else ""),
@@ -5111,7 +5288,15 @@ def cmd_build_word(
             p_qi = doc.add_paragraph(); p_qi.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_qi.paragraph_format.space_before = Pt(8); p_qi.paragraph_format.space_after = Pt(2)
             p_qi.paragraph_format.keep_with_next = True
-            p_qi.add_run().add_picture(str(fig_p), width=Inches(6.0))
+            with Image.open(fig_p) as _qim:
+                _qw, _qh = _qim.size
+            _asp = _qw / max(_qh, 1)
+            _w_in = 6.0
+            _h_in = _w_in / _asp
+            if _h_in > 4.6:
+                _h_in = 4.6
+                _w_in = _h_in * _asp
+            p_qi.add_run().add_picture(str(fig_p), width=Inches(_w_in))
             p_qcap = doc.add_paragraph(); p_qcap.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_qcap.paragraph_format.space_before = Pt(2); p_qcap.paragraph_format.space_after = Pt(8)
             ar(p_qcap, "Figure S", b=True, sz=9.0); _add_word_seq(p_qcap, "FigureS", 9.0)
@@ -6627,7 +6812,7 @@ def _append_si_spectra_to_word(out_dir: Path, spec_path: Path, parsed: dict[str,
     cid = str(spec.get("compound_id") or "").strip()
     if not cid:
         return
-    sid = re.sub(r'[\\/:*?"<>|\s]+', "_", cid).strip("_") or "compound"
+    sid = safe_id(cid)
     docx_path = out_dir / f"{sid}_Structure_Elucidation.docx"
     if not docx_path.is_file():
         return
@@ -6718,8 +6903,12 @@ def _append_si_spectra_to_word(out_dir: Path, spec_path: Path, parsed: dict[str,
         doc = _Doc(str(docx_path))
         if any("Supporting Information — Experimental Spectra" in (p.text or "") for p in doc.paragraphs):
             return
-        # Continue cached SEQ FigureS numbering cleanly after any existing QC SI figures!
-        existing_fig_seqs = len(re.findall(r"SEQ\s+FigureS\b", doc.element.xml))
+        # Continue cached SEQ FigureS numbering cleanly after any existing QC SI figures (via w:instrText)!
+        existing_fig_seqs = sum(
+            1
+            for it_node in doc.element.iter(_qn("w:instrText"))
+            if re.search(r"\bSEQ\s+FigureS\b", it_node.text or "")
+        )
         if existing_fig_seqs > 0:
             seq_cache["FigureS"] = existing_fig_seqs
         settings = doc.settings.element
@@ -6828,13 +7017,15 @@ def _recommend_qc_pathway(
     chrom_tags: list[str] = []
     if any(a.GetIsAromatic() for a in mol_c.GetAtoms()):
         chrom_tags.append("芳环")
+    # Restrict double-bond chromophores to genuine >210 nm C=O, C=S, C=N, N=N, N=O (exclude UV-transparent -C#N, S=O, P=O)
+    _CHROMO_DB_PAIRS = {frozenset((6, 8)), frozenset((6, 16)), frozenset((6, 7)), frozenset((7, 7)), frozenset((7, 8))}
     has_carbonyl_like = any(
-        b.GetBondTypeAsDouble() >= 2.0
-        and {b.GetBeginAtom().GetAtomicNum(), b.GetEndAtom().GetAtomicNum()} & {7, 8, 16}
+        b.GetBondType() == Chem.BondType.DOUBLE
+        and frozenset((b.GetBeginAtom().GetAtomicNum(), b.GetEndAtom().GetAtomicNum())) in _CHROMO_DB_PAIRS
         for b in mol_c.GetBonds()
     )
     if has_carbonyl_like:
-        chrom_tags.append("羰基/亚胺/杂双键")
+        chrom_tags.append("羰基/亚胺/偶氮")
     unsat_atoms = {
         a.GetIdx()
         for a in mol_c.GetAtoms()
@@ -6877,20 +7068,59 @@ def _recommend_qc_pathway(
 
     noesy_list = spec.get("fig1b_noesy") or []
     uncovered_chiral: list[str] = []
-    if n_chiral >= 2 and noesy_list:
+    disconnected_stereo = False
+    if n_chiral >= 2:
         norm_map = {_norm_nmr_lbl(k): v for k, v in lbl_to_idx.items()}
         touched: set[int] = set()
+        # Only propagate NOESY coverage to 1-bond neighbor when neighbor is a non-protonated (quaternary) chiral center!
+        noesy_adj: dict[int, set[int]] = {idx: set() for idx, _ in chiral_all}
+        chiral_set = {idx for idx, _ in chiral_all}
         for item in noesy_list:
+            end_chirals: list[set[int]] = []
             for fk in ("atom1", "atom2"):
                 lk = _norm_nmr_lbl(item.get(fk, ""))
+                c_hit: set[int] = set()
                 if lk in norm_map:
                     ai = norm_map[lk]
                     touched.add(ai)
+                    if ai in chiral_set:
+                        c_hit.add(ai)
                     for nb in mol_c.GetAtomWithIdx(ai).GetNeighbors():
-                        touched.add(nb.GetIdx())
+                        if nb.GetIdx() in chiral_set and nb.GetTotalNumHs() == 0:
+                            touched.add(nb.GetIdx())
+                            c_hit.add(nb.GetIdx())
+                end_chirals.append(c_hit)
+            if len(end_chirals) == 2:
+                for c1 in end_chirals[0]:
+                    for c2 in end_chirals[1]:
+                        if c1 != c2:
+                            noesy_adj[c1].add(c2)
+                            noesy_adj[c2].add(c1)
         for idx, _ in chiral_all:
             if idx not in touched:
                 uncovered_chiral.append(idx_to_lbl.get(idx, str(idx + 1)))
+        # Check whether chiral centers sit in disconnected ring-systems with no inter-domain NOESY bridge
+        if not uncovered_chiral and atom_rings:
+            # Build fused/spiro ring-system components
+            ring_sets = [set(r) for r in atom_rings]
+            ch_adj: dict[int, set[int]] = {c: set(noesy_adj[c]) for c in chiral_set}
+            for rs in ring_sets:
+                in_r = [c for c in chiral_set if c in rs]
+                for c1 in in_r:
+                    for c2 in in_r:
+                        if c1 != c2:
+                            ch_adj[c1].add(c2)
+            start_c = next(iter(chiral_set))
+            vis_c = {start_c}
+            dq_c = deque([start_c])
+            while dq_c:
+                cur_c = dq_c.popleft()
+                for nb_c in ch_adj[cur_c]:
+                    if nb_c not in vis_c:
+                        vis_c.add(nb_c)
+                        dq_c.append(nb_c)
+            if len(vis_c) < len(chiral_set):
+                disconnected_stereo = True
 
     long_noesy: list[str] = []
     if coords_json and coords_json.is_file():
@@ -6908,6 +7138,8 @@ def _recommend_qc_pathway(
         risk_notes.append(f"链状柔性手性中心 C-{','.join(acyclic_chiral[:5])}")
     if uncovered_chiral:
         risk_notes.append(f"无 NOESY 覆盖的手性中心 C-{','.join(uncovered_chiral[:5])}")
+    if disconnected_stereo:
+        risk_notes.append("多个独立环系手性域缺乏跨结构域 NOESY 桥连")
     if long_noesy:
         risk_notes.append(f"3D NOESY >4.0 Å 告警({', '.join(long_noesy[:3])})")
 
@@ -6952,10 +7184,10 @@ def _recommend_qc_pathway(
             "risk_notes": [],
             "options": [],
         }
-    if n_unassigned >= 2:
+    if n_chiral >= 2 and n_unassigned >= 1:
         return {
             "route": "dp4_required",
-            "headline": f"检测到 {n_unassigned}/{n_chiral} 个未定死手性中心：建议先上超算跑 DP4+ 定相对构型（若后续需定绝对构型再补 ECD）。",
+            "headline": f"检测到 {n_unassigned}/{n_chiral} 个未定死手性中心（存在非对映异构体）：建议先上超算跑 DP4+ 定相对构型（若后续需定绝对构型再补 ECD）。",
             "chromophore_note": chrom_warn,
             "risk_notes": risk_notes,
             "options": [("先跑超算 DP4+（定相对构型）", dp4_prompt)],
@@ -7087,7 +7319,7 @@ def main():
         )
         return
 
-    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8-sig"))
     style_name, preset = load_preset(args.style)
     overrides = load_overrides(args.overrides)
 
