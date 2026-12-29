@@ -13,7 +13,7 @@
 #     "lxml>=4.9,<6",
 # ]
 # ///
-"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.1.4).
+"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.2.0).
 
 Subcommands:
     doctor          Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health
@@ -87,6 +87,7 @@ except Exception as _milp_imp_err:
     _HMBC_MILP_IMPORT_ERR = str(_milp_imp_err)
 
 SKILL_DIR = SCRIPT_DIR.parent
+CLI_VERSION = "1.2.0"
 PRESETS_PATH = SKILL_DIR / "references" / "style_presets.json"
 PYMOL_WORKER = SCRIPT_DIR / "pymol_render_worker.py"
 
@@ -2071,38 +2072,226 @@ def _cascade_rename_spec_labels(spec: dict, rename_map: dict[str, str]) -> dict:
     return new_spec
 
 
+def _stamp_carbon_numbers_on_cdxml(
+    src_cdxml: Path,
+    dst_cdxml: Path,
+    heavy_xy: dict[int, tuple[float, float]],
+    heavy_nbrs: dict[int, list[tuple[float, float]]],
+    cdx_idx_to_label: dict[int, str],
+    med_bond_len: float = 14.4,
+) -> Path:
+    """Clone user's exact ChemDraw XML (0.000 pt drift) and stamp clean outward-bisector editable carbon numbers."""
+    import xml.etree.ElementTree as ET
+
+    raw = src_cdxml.read_text(encoding="utf-8", errors="replace")
+    # Preserve DOCTYPE if present
+    doctype_m = re.search(r"<!DOCTYPE[^>]+>", raw)
+    doctype_s = doctype_m.group(0) if doctype_m else '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >'
+
+    root = ET.fromstring(raw)
+    page = root.find("page")
+    if page is None:
+        raise SystemExit(f"ERROR: No <page> found in CDXML: {src_cdxml}")
+
+    # Collect max numeric id and Z so newly appended <t> elements never collide
+    max_id, max_z = 5000, 100
+    for el in root.iter():
+        for attr, cur in (("id", max_id), ("Z", max_z)):
+            v = el.attrib.get(attr)
+            if v and v.isdigit():
+                iv = int(v)
+                if attr == "id" and iv > max_id:
+                    max_id = iv
+                elif attr == "Z" and iv > max_z:
+                    max_z = iv
+
+    # Ensure Arial font and dark-grey color exist in fonttable/colortable
+    ft = root.find("fonttable")
+    if ft is None:
+        ft = ET.Element("fonttable")
+        root.insert(0, ft)
+    arial_id = None
+    max_fid = 2
+    for f_el in ft.findall("font"):
+        fid_s = f_el.attrib.get("id", "")
+        if fid_s.isdigit():
+            max_fid = max(max_fid, int(fid_s))
+        if f_el.attrib.get("name", "").lower() == "arial":
+            arial_id = fid_s
+    if not arial_id:
+        arial_id = str(max_fid + 1)
+        ET.SubElement(ft, "font", {"id": arial_id, "charset": "iso-8859-1", "name": "Arial"})
+
+    ct = root.find("colortable")
+    if ct is None:
+        ct = ET.Element("colortable")
+        root.insert(0, ct)
+        ET.SubElement(ct, "color", {"r": "1.00", "g": "1.00", "b": "1.00"})
+        ET.SubElement(ct, "color", {"r": "0.00", "g": "0.00", "b": "0.00"})
+    # ChemDraw color indices: 0=bg, 1=fg, 2=first <color>, 3=second <color>, ...
+    colors = ct.findall("color")
+    grey_idx = None
+    for ci, c_el in enumerate(colors):
+        try:
+            rr, gg, bb = float(c_el.attrib.get("r", 0)), float(c_el.attrib.get("g", 0)), float(c_el.attrib.get("b", 0))
+            if abs(rr - 0.27) < 0.08 and abs(gg - 0.27) < 0.08 and abs(bb - 0.27) < 0.08:
+                grey_idx = str(ci + 2)
+                break
+        except Exception:
+            pass
+    if grey_idx is None:
+        ET.SubElement(ct, "color", {"r": "0.27", "g": "0.27", "b": "0.27"})
+        grey_idx = str(len(colors) + 2)
+
+    scale = max(0.75, min(2.2, med_bond_len / 14.4))
+    offset_pt = 7.2 * scale
+    font_sz = f"{6.0 * scale:.1f}"
+
+    for ci, lbl in sorted(cdx_idx_to_label.items()):
+        if ci not in heavy_xy:
+            continue
+        hx, hy = heavy_xy[ci]
+        nbrs = heavy_nbrs.get(ci, [])
+        if nbrs:
+            vx, vy = 0.0, 0.0
+            for nx, ny in nbrs:
+                dx, dy = nx - hx, ny - hy
+                ln = math.hypot(dx, dy)
+                if ln > 1e-6:
+                    vx += dx / ln
+                    vy += dy / ln
+            vn = math.hypot(vx, vy)
+            if vn > 0.15:
+                ox, oy = -vx / vn, -vy / vn
+            else:
+                dx0, dy0 = nbrs[0][0] - hx, nbrs[0][1] - hy
+                ln0 = max(math.hypot(dx0, dy0), 1e-6)
+                ox, oy = -dy0 / ln0, dx0 / ln0
+        else:
+            ox, oy = 0.0, -1.0
+        lx = hx + offset_pt * ox
+        ly = hy + offset_pt * oy + 2.0 * scale
+        max_id += 1
+        max_z += 1
+        t_el = ET.SubElement(
+            page,
+            "t",
+            {
+                "id": str(max_id),
+                "p": f"{lx:.2f} {ly:.2f}",
+                "Z": str(max_z),
+                "IgnoreWarnings": "yes",
+                "CaptionJustification": "Center",
+                "Justification": "Center",
+                "LineHeight": "auto",
+            },
+        )
+        s_el = ET.SubElement(t_el, "s", {"font": arial_id, "size": font_sz, "color": grey_idx})
+        s_el.text = str(lbl).replace("'", "′")
+
+    body_xml = ET.tostring(root, encoding="unicode")
+    out_xml = f'<?xml version="1.0" encoding="UTF-8" ?>\n{doctype_s}\n{body_xml}\n'
+    dst_cdxml.parent.mkdir(parents=True, exist_ok=True)
+    dst_cdxml.write_text(out_xml, encoding="utf-8")
+    return dst_cdxml
+
+
+def _strip_carbon_numbers_from_cdxml(src_cdxml: Path, dst_cdxml: Path) -> Path:
+    """Copy a user CDXML while removing loose page-level carbon-number <t> labels so plain <id>_Structure.cdxml stays clean."""
+    import xml.etree.ElementTree as ET
+
+    raw = src_cdxml.read_text(encoding="utf-8", errors="replace")
+    doctype_m = re.search(r"<!DOCTYPE[^>]+>", raw)
+    doctype_s = doctype_m.group(0) if doctype_m else '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >'
+    root = ET.fromstring(raw)
+    page = root.find("page")
+    if page is not None:
+        num_re = re.compile(r"^(?:C-?|c-?)?\d+['′]?(?:-OCH3|-OMe|-OH)?$")
+        for t_el in list(page.findall("t")):
+            txt = _norm_nmr_lbl("".join(t_el.itertext()).strip())
+            if txt and len(txt) <= 11 and num_re.match(txt):
+                page.remove(t_el)
+    body_xml = ET.tostring(root, encoding="unicode")
+    dst_cdxml.parent.mkdir(parents=True, exist_ok=True)
+    dst_cdxml.write_text(f'<?xml version="1.0" encoding="UTF-8" ?>\n{doctype_s}\n{body_xml}\n', encoding="utf-8")
+    return dst_cdxml
+
+
+def _render_cdxml_preview(cdxml_path: Path, png_path: Path, title_text: str = "", dpi: int = 600) -> str:
+    """Render any .cdxml to PNG via ChemDraw COM (preferred) or Matplotlib fallback."""
+    if _render_cdxml_via_chemdraw_com(cdxml_path, png_path, dpi=dpi, transparent=False, pad_px=40):
+        return "ChemDraw-COM"
+    cw, ch = _cdxml_tight_wh(cdxml_path)
+    fig = plt.figure(figsize=(cw / 72.0, ch / 72.0), dpi=min(dpi, 450))
+    ax = fig.add_axes([0, 0, 1, 1])
+    render_cdxml_on_ax(ax, cdxml_path, title_text=title_text, auto_crop=True)
+    fig.savefig(png_path, format="png", dpi=min(dpi, 450), bbox_inches="tight", pad_inches=0.06, facecolor="white")
+    plt.close(fig)
+    return "Matplotlib"
+
+
 def sync_spec_labels_from_cdxml(
     spec: dict,
     spec_path: Path | None,
     cdxml_path: Path,
     out_dir: Path | None = None,
-) -> tuple[dict, Path | None]:
-    """Compare carbon-number <t> labels in user-edited CDXML against spec['atom_map_to_label'].
+    strict_gate: bool = True,
+    emit_numbered_preview: bool = False,
+) -> tuple[dict, Path | None, Path | None, Path | None]:
+    """Strict Stage-2 Numbering Lock Gate between user's finalized ChemDraw (.cdxml) and spec.json.
 
-    - If user only adjusted 2D aesthetics (0 carbon numbers changed): returns (spec, None) untouched.
-    - If user edited one or more carbon numbers: cascades renames atomically across all spec tables/edges/prose
-      and saves a new versioned *_spec_v2.json (never overwriting the original spec file).
+    Handles both clean paths with ZERO silent corruption:
+      - Path A (Unnumbered CDXML: 0 numeric labels on page):
+          Locks user's exact 2D coordinates (0.000 pt drift), keeps original spec.json numbering,
+          and optionally stamps clean outward-bisector carbon numbers onto <id>_2D_Numbered.cdxml/.png.
+      - Path B (User-Numbered CDXML: >=1 numeric label on page):
+          Enforces 5 strict hard-stop checks BEFORE allowing publication or QC calculations:
+            1) Single target structure on page (blocks multi-structure canvases);
+            2) Exact skeletal connectivity match vs spec['smiles'] (Structure-Diff);
+            3) Zero floating / Clean-Up-displaced labels (> capture_radius from any carbon);
+            4) Zero overcrowded carbons (2 labels on same carbon) & zero duplicate numbers;
+            5) 100% carbon coverage (every carbon atom numbered; blocks half-deleted partial labels).
+          Only when ALL 5 checks pass does it cascade renames into a new versioned *_spec_v2.json!
+
+    Returns: (effective_spec, saved_spec_path_or_None, numbered_cdxml_or_None, numbered_png_or_None).
     """
-    m_cdx, hint_by_cdx_idx = _mol_from_cdxml_with_stereo(cdxml_path)
-    if not hint_by_cdx_idx:
-        print("[sync-labels] No carbon-number annotations found in user CDXML (geometry-only edit; keeping original spec numbering).")
-        return spec, None
+    m_cdx, hint_by_cdx_idx, diag = _mol_from_cdxml_with_stereo(cdxml_path, return_diagnostics=True)
+
+    # Gate 0a: Multi-structure canvas hard block
+    if diag.get("large_fragment_count", 1) >= 2:
+        raise SystemExit(
+            f"ERROR [Numbering-Gate / Multi-Structure]: Detected {diag['large_fragment_count']} chemical structures "
+            f"on page in '{cdxml_path.name}'.\n"
+            f"  Please keep ONLY the single target molecule on the ChemDraw canvas and re-run."
+        )
 
     mol_ref = Chem.MolFromSmiles(spec["smiles"])
     if mol_ref is None:
-        return spec, None
+        raise SystemExit("ERROR [Numbering-Gate]: Invalid 'smiles' in spec.json.")
     Chem.AssignStereochemistry(mol_ref, cleanIt=True, force=True)
     amap = spec.get("atom_map_to_label", {})
-    ref_jnp = {}
+    ref_jnp: dict[int, str] = {}
     for at in mol_ref.GetAtoms():
         am = at.GetAtomMapNum()
         if am and str(am) in amap:
             ref_jnp[at.GetIdx()] = _norm_nmr_lbl(str(amap[str(am)]))
         at.SetAtomMapNum(0)
 
+    # Gate 0b: Structure-Diff skeletal connectivity check
     matches = m_cdx.GetSubstructMatches(mol_ref, uniquify=False, maxMatches=512)
     if not matches or m_cdx.GetNumAtoms() != mol_ref.GetNumAtoms():
-        return spec, None
+        raise SystemExit(
+            f"ERROR [Structure-Diff]: User CDXML '{cdxml_path.name}' ({m_cdx.GetNumAtoms()} heavy atoms) "
+            f"does not match spec['smiles'] ({mol_ref.GetNumAtoms()} heavy atoms / connectivity mismatch)!\n"
+            f"  Fix the structure drawing (or update spec['smiles'] if the elucidated structure changed) before locking numbering."
+        )
+
+    total_numeric = int(diag.get("total_numeric_labels", 0))
+    floating = diag.get("floating_labels", [])
+    overcrowded = diag.get("overcrowded_carbons", [])
+    heavy_xy = diag.get("heavy_xy", {})
+    heavy_nbrs = diag.get("heavy_nbrs", {})
+    med_bl = float(diag.get("median_bond_len", 14.4))
 
     ref_cip = {a.GetIdx(): a.GetProp("_CIPCode") for a in mol_ref.GetAtoms() if a.HasProp("_CIPCode")}
     cdx_cip = {a.GetIdx(): a.GetProp("_CIPCode") for a in m_cdx.GetAtoms() if a.HasProp("_CIPCode")}
@@ -2114,39 +2303,142 @@ def sync_spec_labels_from_cdxml(
         scored.append((100 * (ch_ok - ch_bad) + 10 * unchanged_hits, ch_ok, unchanged_hits, -mi, mt))
     scored.sort(reverse=True)
     best_match = scored[0][4]
+    best_unchanged = scored[0][2]
+
+    cid = str(spec.get("compound_id", "compound"))
+    sid = safe_id(cid)
+    num_cdx_out: Path | None = None
+    num_png_out: Path | None = None
+
+    # ---------- Path A: Unnumbered CDXML -> Auto-number onto user's locked 2D structure ----------
+    if total_numeric == 0:
+        print(
+            f"[Numbering-Gate] Mode A (Auto-Numbering): '{cdxml_path.name}' has 0 manual labels "
+            f"(structure match 100% OK, {m_cdx.GetNumAtoms()} heavy atoms). Locking 2D coords & keeping spec.json numbering."
+        )
+        if emit_numbered_preview and out_dir is not None:
+            cdx_idx_to_lbl = {
+                ci: ref_jnp[ri]
+                for ri, ci in enumerate(best_match)
+                if mol_ref.GetAtomWithIdx(ri).GetAtomicNum() == 6 and ri in ref_jnp
+            }
+            num_cdx_out = out_dir / f"{sid}_2D_Numbered.cdxml"
+            num_png_out = out_dir / f"{sid}_2D_Numbered.png"
+            _stamp_carbon_numbers_on_cdxml(cdxml_path, num_cdx_out, heavy_xy, heavy_nbrs, cdx_idx_to_lbl, med_bond_len=med_bl)
+            rtag = _render_cdxml_preview(num_cdx_out, num_png_out, title_text=cid, dpi=600)
+            print(f"[Numbering-Gate] Auto-numbered preview saved ({rtag}, 0.000 pt drift) -> {num_cdx_out} & {num_png_out}")
+        return spec, None, num_cdx_out, num_png_out
+
+    # ---------- Path B: User-Numbered CDXML -> Strict 5-Rule Verification Gate ----------
+    gate_errors: list[str] = []
+
+    if floating:
+        flt_s = ", ".join(f"'{lbl}' ({dist:.1f} pt)" for lbl, dist in floating[:8])
+        gate_errors.append(
+            f"[Floating-Labels] Found {len(floating)} carbon-number textbox(es) floating far from any carbon "
+            f"(>{diag.get('capture_radius', 13.5):.1f} pt): {flt_s}.\n"
+            f"    -> Likely caused by ChemDraw 'Clean Up Structure', dragging the skeleton, or a stray compound number.\n"
+            f"    -> Fix: Move labels right next to their carbons, OR delete all numbers so Mode A auto-numbers cleanly."
+        )
+
+    if overcrowded:
+        oc_s = "; ".join(f"labels {lbls} on same carbon" for _, lbls in overcrowded[:6])
+        gate_errors.append(
+            f"[Overcrowded-Carbons] Multiple labels landed on the same carbon atom: {oc_s}."
+        )
 
     rename_map: dict[str, str] = {}
     target_seen: dict[str, str] = {}
+    dup_errs: list[str] = []
+    missing_orig_carbons: list[str] = []
+    total_carbons = 0
     for ri, ci in enumerate(best_match):
         if mol_ref.GetAtomWithIdx(ri).GetAtomicNum() != 6:
             continue
-        if ci not in hint_by_cdx_idx or ri not in ref_jnp:
+        total_carbons += 1
+        old_l = ref_jnp.get(ri, f"atom#{ri+1}")
+        if ci not in hint_by_cdx_idx:
+            missing_orig_carbons.append(old_l)
             continue
-        old_l = ref_jnp[ri]
         new_l = hint_by_cdx_idx[ci]
         if new_l in target_seen and target_seen[new_l] != old_l:
-            print(f"[sync-labels] WARNING: Duplicate carbon number '{new_l}' detected in {cdxml_path.name} (assigned to both {target_seen[new_l]} and {old_l}); skipping auto-rename.")
-            return spec, None
-        target_seen[new_l] = old_l
-        if new_l != old_l:
+            dup_errs.append(f"'{new_l}' assigned to both orig C-{target_seen[new_l]} and orig C-{old_l}")
+        else:
+            target_seen[new_l] = old_l
+        if ri in ref_jnp and new_l != old_l:
             rename_map[old_l] = new_l
 
-    if not rename_map:
-        print(f"[sync-labels] Geometry-only edit ({len(hint_by_cdx_idx)} carbon numbers matched identically; 0 renamed). Locking 2D coords.")
-        return spec, None
+    if dup_errs:
+        gate_errors.append(
+            f"[Duplicate-Numbers] Duplicate carbon number(s) detected: {'; '.join(dup_errs[:8])}."
+        )
 
-    # Guard against partial rename colliding with an untouched existing carbon number
-    existing_carbons = {ref_jnp[ri] for ri in ref_jnp if mol_ref.GetAtomWithIdx(ri).GetAtomicNum() == 6}
-    untouched = existing_carbons - set(rename_map.keys())
-    collisions = set(rename_map.values()) & untouched
-    if collisions:
-        print(f"[sync-labels] WARNING: New carbon label(s) {sorted(collisions)} collide with unrenamed carbon(s); skipping auto-rename to prevent ambiguity.")
-        return spec, None
+    if missing_orig_carbons:
+        miss_s = ", ".join(f"C-{x}" for x in missing_orig_carbons[:12])
+        if len(missing_orig_carbons) > 12:
+            miss_s += f" ... (+{len(missing_orig_carbons)-12} more)"
+        gate_errors.append(
+            f"[Incomplete-Numbering] Only {total_carbons - len(missing_orig_carbons)}/{total_carbons} carbons are numbered "
+            f"(missing {len(missing_orig_carbons)}: {miss_s}).\n"
+            f"    -> If you deleted/redrew part of the structure, either finish numbering ALL {total_carbons} carbons "
+            f"OR delete all number textboxes so Mode A auto-numbers your redrawn structure cleanly."
+        )
+
+    # Guard against partial rename colliding with untouched carbons (defense in depth)
+    if not gate_errors and rename_map:
+        existing_carbons = {ref_jnp[ri] for ri in ref_jnp if mol_ref.GetAtomWithIdx(ri).GetAtomicNum() == 6}
+        untouched = existing_carbons - set(rename_map.keys())
+        collisions = set(rename_map.values()) & untouched
+        if collisions:
+            gate_errors.append(
+                f"[Label-Collision] New carbon label(s) {sorted(collisions)} collide with unrenamed carbon(s)."
+            )
+
+    if gate_errors:
+        msg = [
+            f"ERROR [Numbering-Gate BLOCKED]: Manual numbering in '{cdxml_path.name}' failed validation ({len(gate_errors)} issue(s)):",
+        ]
+        for idx_e, ge in enumerate(gate_errors, 1):
+            msg.append(f"  {idx_e}. {ge}")
+        msg.append("  -> Downstream publication & ECD/DP4+ calculation blocked until numbering is 100% valid.")
+        if strict_gate:
+            raise SystemExit("\n".join(msg))
+        print("\n".join(msg))
+        return spec, None, None, None
+
+    # All 5 strict checks PASSED!
+    # Check if molecule has topological symmetry & user renumbered from scratch (advisory table for 5-second visual verify)
+    if len(matches) > 1 and rename_map and best_unchanged == 0:
+        row_shift = {}
+        for r in spec.get("rows", []):
+            p_k = _norm_nmr_lbl(str(r.get("pos", "")))
+            if p_k and p_k not in row_shift:
+                row_shift[p_k] = f"dC={r.get('dC', '-')}, dH={r.get('dH', '-')}"
+        print(
+            f"[Numbering-Gate ADVISORY / Symmetry]: Molecule has {len(matches)} topologically equivalent automorphisms "
+            f"and all labels were newly numbered from scratch. Please double-check symmetric branch shift mapping:"
+        )
+        for old_k, new_k in sorted(rename_map.items()):
+            print(f"    orig C-{old_k} ({row_shift.get(old_k, '')})  ==>  new C-{new_k}")
+
+    if not rename_map:
+        print(
+            f"[Numbering-Gate] PASS (Mode B): All {total_carbons}/{total_carbons} manual carbon numbers verified "
+            f"(0 floating, 0 duplicates, 0 renamed). Locking 2D coords & keeping original spec.json."
+        )
+        if emit_numbered_preview and out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            num_cdx_out = out_dir / f"{sid}_2D_Numbered.cdxml"
+            num_png_out = out_dir / f"{sid}_2D_Numbered.png"
+            if cdxml_path.resolve() != num_cdx_out.resolve():
+                shutil.copy2(cdxml_path, num_cdx_out)
+            _render_cdxml_preview(num_cdx_out, num_png_out, title_text=cid, dpi=600)
+        return spec, None, num_cdx_out, num_png_out
 
     new_spec = _cascade_rename_spec_labels(spec, rename_map)
     # Save new versioned spec (never overwrite source!)
     save_root = spec_path.parent if spec_path and spec_path.parent.is_dir() else (out_dir or cdxml_path.parent)
-    base_stem = re.sub(r"_v\d+$", "", spec_path.stem) if spec_path else f"{safe_id(str(spec['compound_id']))}_spec"
+    base_stem = re.sub(r"_v\d+$", "", spec_path.stem) if spec_path else f"{sid}_spec"
     ver = 2
     saved_p = save_root / f"{base_stem}_v{ver}.json"
     while saved_p.exists():
@@ -2154,14 +2446,25 @@ def sync_spec_labels_from_cdxml(
         saved_p = save_root / f"{base_stem}_v{ver}.json"
     saved_p.write_text(json.dumps(new_spec, indent=2, ensure_ascii=False), encoding="utf-8")
     diff_str = ", ".join(f"{k}->{v}" for k, v in sorted(rename_map.items()))
-    print(f"[sync-labels] Synced {len(rename_map)} edited carbon number(s) from {cdxml_path.name}: {diff_str}")
-    print(f"[sync-labels] Saved versioned spec (original preserved) -> {saved_p}")
-    return new_spec, saved_p
+    print(
+        f"[Numbering-Gate] PASS (Mode B): Verified {total_carbons}/{total_carbons} manual carbon numbers "
+        f"(0 floating, 0 duplicates, {len(rename_map)} renamed): {diff_str}"
+    )
+    print(f"[Numbering-Gate] Saved versioned spec (original preserved) -> {saved_p}")
+    if emit_numbered_preview and out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        num_cdx_out = out_dir / f"{sid}_2D_Numbered.cdxml"
+        num_png_out = out_dir / f"{sid}_2D_Numbered.png"
+        if cdxml_path.resolve() != num_cdx_out.resolve():
+            shutil.copy2(cdxml_path, num_cdx_out)
+        _render_cdxml_preview(num_cdx_out, num_png_out, title_text=cid, dpi=600)
+    return new_spec, saved_p, num_cdx_out, num_png_out
 
 
-def cmd_draft_2d(spec: dict, out_dir: Path, with_numbers: bool = True) -> tuple[Path, Path]:
-    """Stage-2 Human-in-the-Loop Gate: emit clean ACS 1996 2D structure draft (.cdxml + .png)
-    WITH editable carbon numbers by default so chemists can review/prettify layout or edit atom numbering."""
+def cmd_draft_2d(spec: dict, out_dir: Path, with_numbers: bool = False) -> tuple[Path, Path]:
+    """Stage-1 Human-in-the-Loop Gate: emit a CLEAN UNNUMBERED ACS 1996 2D structure (.cdxml + .png)
+    by default so chemists can freely Clean Up, redraw, or replace the drawing without any floating labels.
+    Pass with_numbers=True only when explicitly requesting pre-annotated numbers."""
     out_dir.mkdir(parents=True, exist_ok=True)
     cid = str(spec["compound_id"])
     sid = safe_id(cid)
@@ -2169,22 +2472,18 @@ def cmd_draft_2d(spec: dict, out_dir: Path, with_numbers: bool = True) -> tuple[
     png_out = out_dir / f"{sid}_2D_Draft.png"
     src_cdx = spec.get("structure_2d_cdxml")
     if src_cdx and os.path.isfile(src_cdx) and not with_numbers:
-        shutil.copy2(src_cdx, cdxml_out)
-        if not _render_cdxml_via_chemdraw_com(cdxml_out, png_out, dpi=600, transparent=False, pad_px=40):
-            cw, ch = _cdxml_tight_wh(cdxml_out)
-            fig = plt.figure(figsize=(cw / 72.0, ch / 72.0), dpi=450)
-            ax = fig.add_axes([0, 0, 1, 1])
-            render_cdxml_on_ax(ax, cdxml_out, title_text=cid, auto_crop=True)
-            fig.savefig(png_out, format="png", dpi=450, bbox_inches="tight", pad_inches=0.06, facecolor="white")
-            plt.close(fig)
-        print(f"[draft-2d] Existing 2D structure copied for review -> {cdxml_out} & {png_out}")
+        _strip_carbon_numbers_from_cdxml(Path(src_cdx), cdxml_out)
+        _render_cdxml_preview(cdxml_out, png_out, title_text=cid, dpi=600)
+        print(f"[draft-2d] Existing 2D structure copied (unnumbered) for editing -> {cdxml_out} & {png_out}")
         return cdxml_out, png_out
-    tmp_cdx, tmp_png = cmd_build_structure(spec["smiles"], cid, out_dir, spec=spec, show_numbers=with_numbers)
+    tmp_cdx, tmp_png = cmd_build_structure(
+        spec["smiles"], cid, out_dir, spec=spec, show_numbers=with_numbers, include_caption=False
+    )
     if tmp_cdx != cdxml_out:
         shutil.move(str(tmp_cdx), str(cdxml_out))
     if tmp_png != png_out:
         shutil.move(str(tmp_png), str(png_out))
-    print(f"[draft-2d] Review/edit {cdxml_out} in ChemDraw (numbering={'ON' if with_numbers else 'OFF'}), then run: run-all --spec <SPEC> --user-cdxml {cdxml_out} --out-dir <OUT>")
+    print(f"[draft-2d] Clean 2D structure ready (numbering={'ON' if with_numbers else 'OFF'}) -> {cdxml_out} & {png_out}")
     return cdxml_out, png_out
 
 
@@ -2199,17 +2498,12 @@ def cmd_export_plain_structure(spec: dict, out_dir: Path) -> tuple[Path, Path]:
     src_cdx = spec.get("structure_2d_cdxml")
     if src_cdx and os.path.isfile(src_cdx):
         if Path(src_cdx).resolve() != cdxml_out.resolve():
-            shutil.copy2(src_cdx, cdxml_out)
-        cd_ok = _render_cdxml_via_chemdraw_com(cdxml_out, png_out, dpi=600, transparent=False, pad_px=40)
-        if not cd_ok:
-            cw, ch = _cdxml_tight_wh(cdxml_out)
-            fig = plt.figure(figsize=(cw / 72.0, ch / 72.0), dpi=600)
-            ax = fig.add_axes([0, 0, 1, 1])
-            render_cdxml_on_ax(ax, cdxml_out, title_text=cid, auto_crop=True)
-            fig.savefig(png_out, format="png", dpi=600, bbox_inches="tight", pad_inches=0.06, facecolor="white")
-            plt.close(fig)
-        rtag = "ChemDraw-COM" if cd_ok else "Matplotlib"
+            # Strip any loose carbon-number labels from user-numbered CDXML so plain Structure stays publication-clean
+            _strip_carbon_numbers_from_cdxml(Path(src_cdx), cdxml_out)
+        rtag = _render_cdxml_preview(cdxml_out, png_out, title_text=cid, dpi=600)
         print(f"[structure] Full-stereo plain 2D structure saved ({rtag}) -> {cdxml_out} & {png_out}")
+        # Point downstream Fig1A/Kabsch to this clean unnumbered 0.000-pt clone so manual labels never double up with MILP labels
+        spec["structure_2d_cdxml"] = str(cdxml_out)
         return cdxml_out, png_out
     cdxml_out, png_out = cmd_build_structure(spec["smiles"], cid, out_dir, spec=spec)
     # Feed this exact clean stereo template downstream so Fig1A and 3D Kabsch share 100% identical 2D geometry
@@ -5186,6 +5480,7 @@ def cmd_build_structure(
     out_dir: Path,
     spec: dict | None = None,
     show_numbers: bool = False,
+    include_caption: bool = True,
 ) -> tuple[Path, Path]:
     """Pure-Python ACS Document 1996 plain 2D structure (.cdxml + 600-dpi .png) fallback.
 
@@ -5282,12 +5577,13 @@ def cmd_build_structure(
                 f'CaptionJustification="Center" Justification="Center" LineHeight="auto">'
                 f'<s font="3" size="6.0" color="4">{disp_num}</s></t>'
             )
-    els.append(
-        f'  <t id="{nid_next()}" p="{0.5 * (OX + max_x):.2f} {max_y + 24:.2f}" Z="{z_next()}" IgnoreWarnings="yes" CaptionJustification="Center" Justification="Center" LineHeight="auto"><s font="3" size="10.0" color="3" face="1">{compound_id}</s></t>'
-    )
+    if include_caption:
+        els.append(
+            f'  <t id="{nid_next()}" p="{0.5 * (OX + max_x):.2f} {max_y + 24:.2f}" Z="{z_next()}" IgnoreWarnings="yes" CaptionJustification="Center" Justification="Center" LineHeight="auto"><s font="3" size="10.0" color="3" face="1">{compound_id}</s></t>'
+        )
     xml = f'''<?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >
-<CDXML CreationProgram="np-nmr-suite-v1.1.4"
+<CDXML CreationProgram="np-nmr-suite-v1.2.0"
  BondLength="14.4" BondSpacing="18" ChainAngle="120"
  LineWidth="0.68" BoldWidth="1.85" MarginWidth="1.6" HashSpacing="2.5"
  LabelFont="3" LabelSize="10" CaptionFont="3" CaptionSize="10"
@@ -5320,9 +5616,15 @@ def cmd_build_structure(
     return cdxml_out, png_out
 
 
-def _mol_from_cdxml_with_stereo(cdxml_path: Path) -> tuple[Chem.Mol, dict[int, str]]:
+def _mol_from_cdxml_with_stereo(
+    cdxml_path: Path,
+    return_diagnostics: bool = False,
+):
     """Parse a ChemDraw .cdxml file into a sanitized heavy-atom RDKit Mol preserving 2D wedge/hash chirality
-    (including explicit wedged/hashed C-H bonds and abbreviated Fragment superatoms) plus any nearby number labels.
+    (including explicit wedged/hashed C-H bonds and abbreviated Fragment superatoms) plus nearby carbon number labels.
+
+    When return_diagnostics=True, returns (m_heavy, hint_by_idx, diag) with dynamic bond-length capture radius,
+    nearest-first assignment, floating-label detection, overcrowded-carbon detection, and multi-fragment counts.
     """
     import xml.etree.ElementTree as ET
 
@@ -5333,6 +5635,7 @@ def _mol_from_cdxml_with_stereo(cdxml_path: Path) -> tuple[Chem.Mol, dict[int, s
     frags = page.findall("fragment")
     if not frags:
         raise SystemExit(f"ERROR: No <fragment> found in CDXML: {cdxml_path}")
+    large_frags = [f for f in frags if len(f.findall("n")) >= 5]
     src_frag = max(frags, key=lambda f: len(f.findall("n")))
 
     rw = Chem.RWMol()
@@ -5389,11 +5692,16 @@ def _mol_from_cdxml_with_stereo(cdxml_path: Path) -> tuple[Chem.Mol, dict[int, s
         id_to_idx[nid] = rw.AddAtom(at_obj)
 
     wedges: list[tuple[int, int, str]] = []
+    bond_lengths: list[float] = []
     for b in src_frag.findall("b"):
         b1 = superatom_ext_map.get(b.attrib["B"], b.attrib["B"])
         b2 = superatom_ext_map.get(b.attrib["E"], b.attrib["E"])
         if b1 not in id_to_idx or b2 not in id_to_idx:
             continue
+        if b1 in node_xy and b2 in node_xy:
+            bl_v = math.hypot(node_xy[b1][0] - node_xy[b2][0], node_xy[b1][1] - node_xy[b2][1])
+            if 3.0 <= bl_v <= 100.0:
+                bond_lengths.append(bl_v)
         ord_s = b.attrib.get("Order", "1")
         disp_s = b.attrib.get("Display", "")
         bt = {"1": Chem.BondType.SINGLE, "2": Chem.BondType.DOUBLE, "3": Chem.BondType.TRIPLE}.get(ord_s, Chem.BondType.SINGLE)
@@ -5417,16 +5725,12 @@ def _mol_from_cdxml_with_stereo(cdxml_path: Path) -> tuple[Chem.Mol, dict[int, s
         if b_obj is not None:
             if b_obj.GetBeginAtomIdx() == bi:
                 b_obj.SetBondDir(Chem.BondDir.BEGINWEDGE if ds == "WedgeBegin" else Chem.BondDir.BEGINDASH)
-            else:
-                # Reverse bond direction cleanly so wedge originates at the chiral center
-                pass
     try:
         Chem.AssignChiralTypesFromBondDirs(m_full, confId=0)
         Chem.AssignStereochemistry(m_full, cleanIt=True, force=True)
     except Exception:
         pass
 
-    # Tag heavy atoms with original CDXML XY before RemoveHs so we can match optional user carbon labels
     idx_to_nid = {v: k for k, v in id_to_idx.items()}
     for a in m_full.GetAtoms():
         if a.GetAtomicNum() != 1 and a.GetIdx() in idx_to_nid:
@@ -5436,29 +5740,79 @@ def _mol_from_cdxml_with_stereo(cdxml_path: Path) -> tuple[Chem.Mol, dict[int, s
     m_heavy = Chem.RemoveHs(m_full)
     Chem.AssignStereochemistry(m_heavy, cleanIt=True, force=True)
 
-    # Match optional page-level carbon number text annotations within 11 pt of a heavy atom
-    hint_by_idx: dict[int, str] = {}
-    heavy_xy = {}
+    heavy_xy: dict[int, tuple[float, float]] = {}
+    carbon_xy: dict[int, tuple[float, float]] = {}
     for a in m_heavy.GetAtoms():
         if a.HasProp("_cdx_xy"):
             sx, sy = map(float, a.GetProp("_cdx_xy").split(","))
             heavy_xy[a.GetIdx()] = (sx, sy)
+            if a.GetAtomicNum() == 6:
+                carbon_xy[a.GetIdx()] = (sx, sy)
             a.ClearProp("_cdx_xy")
+    heavy_nbrs: dict[int, list[tuple[float, float]]] = {i: [] for i in heavy_xy}
+    for bd in m_heavy.GetBonds():
+        u, v = bd.GetBeginAtomIdx(), bd.GetEndAtomIdx()
+        if u in heavy_xy and v in heavy_xy:
+            heavy_nbrs[u].append(heavy_xy[v])
+            heavy_nbrs[v].append(heavy_xy[u])
+
+    med_bl = float(np.median(bond_lengths)) if bond_lengths else 14.4
+    capture_radius = max(12.5, min(28.0, 0.95 * med_bl))
+    lbl_re = re.compile(r"^(?:C-?|c-?)?(\d+['′]?(?:-OCH3|-OMe|-OH)?)$")
+
+    # Gather all page-level numeric carbon labels (supporting 1, 1', C-1, C1), assign closest-first!
+    raw_candidates: list[tuple[float, int | None, str]] = []
+    floating_labels: list[tuple[str, float]] = []
     for t_el in page.findall("t"):
         if "p" not in t_el.attrib:
             continue
-        txt = "".join(t_el.itertext()).strip()
-        txt_n = _norm_nmr_lbl(txt)
-        if not txt_n or len(txt_n) > 9 or not re.match(r"^\d+[']?(?:-OCH3|-OH)?$", txt_n):
+        raw_txt = "".join(t_el.itertext()).strip()
+        txt_n = _norm_nmr_lbl(raw_txt)
+        if not txt_n or len(txt_n) > 11:
             continue
+        m_lbl = lbl_re.match(txt_n)
+        if not m_lbl:
+            continue
+        clean_lbl = _norm_nmr_lbl(m_lbl.group(1))
         tx, ty = map(float, t_el.attrib["p"].split())
-        best_i, best_d = None, 13.5
-        for ai, (hx, hy) in heavy_xy.items():
+        best_i, best_d = None, 1e9
+        for ai, (hx, hy) in carbon_xy.items():
             d = math.hypot(tx - hx, (ty - 2.0) - hy)
             if d < best_d:
                 best_d, best_i = d, ai
-        if best_i is not None and best_i not in hint_by_idx:
-            hint_by_idx[best_i] = txt_n
+        # Ignore standalone bold compound-number caption placed far below the structure (e.g. '1' at bottom center)
+        s_children = t_el.findall("s")
+        is_bold_caption = bool(s_children) and all(sc.attrib.get("face") == "1" for sc in s_children)
+        if is_bold_caption and best_d > capture_radius * 1.15:
+            continue
+        if best_i is not None and best_d <= capture_radius:
+            raw_candidates.append((best_d, best_i, clean_lbl))
+        else:
+            floating_labels.append((clean_lbl, best_d))
+
+    raw_candidates.sort(key=lambda t: t[0])
+    hint_by_idx: dict[int, str] = {}
+    overcrowded_map: dict[int, list[str]] = {}
+    for _, ai, clbl in raw_candidates:
+        if ai is None:
+            continue
+        if ai not in hint_by_idx:
+            hint_by_idx[ai] = clbl
+        else:
+            overcrowded_map.setdefault(ai, [hint_by_idx[ai]]).append(clbl)
+
+    if return_diagnostics:
+        diag = {
+            "large_fragment_count": len(large_frags),
+            "median_bond_len": med_bl,
+            "capture_radius": capture_radius,
+            "total_numeric_labels": len(raw_candidates) + len(floating_labels),
+            "floating_labels": floating_labels,
+            "overcrowded_carbons": list(overcrowded_map.items()),
+            "heavy_xy": heavy_xy,
+            "heavy_nbrs": heavy_nbrs,
+        }
+        return m_heavy, hint_by_idx, diag
     return m_heavy, hint_by_idx
 
 
@@ -5678,7 +6032,7 @@ def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
 
     lsd_exe, outlsd_exe = find_lsd_binaries() if HAS_LSD_CEGAR_ENGINE else (None, None)
     report = {
-        "cli_version": "1.1.2",
+        "cli_version": CLI_VERSION,
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "python": platform.python_version(),
         "uv": uv_path or "not_found",
@@ -5695,7 +6049,7 @@ def cmd_doctor(check_pymol: bool = False, as_json: bool = False) -> None:
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
-    print("=== NP NMR Suite v1.1.2 Environment Doctor ===")
+    print(f"=== NP NMR Suite v{CLI_VERSION} Environment Doctor ===")
     print(f"  OS / Arch       : {report['os']}")
     print(f"  Python / uv     : {report['python']} | uv={report['uv']}")
     print(f"  MILP Engine     : {'OK' if HAS_HMBC_MILP_ENGINE else 'MISSING'} | SciPy HiGHS={'OK' if highs_ok else 'FAIL'} ({highs_ms} ms)")
@@ -6002,7 +6356,7 @@ def _append_si_spectra_to_word(out_dir: Path, spec_path: Path, parsed: dict[str,
 
 
 def main():
-    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.1.2 (Bidirectional LSD-CEGAR + Joint MILP + JACS风 & JNP风)")
+    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.2.0 (Bidirectional LSD-CEGAR + Joint MILP + Clean 3-Stage Numbering Gate)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_doc = sub.add_parser("doctor", help="Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health")
     p_doc.add_argument("--check-pymol", action="store_true", help="Actively test PyMOL wheel availability")
@@ -6013,17 +6367,18 @@ def main():
     p_ins.add_argument("--cdxml", default=None, help="ChemDraw .cdxml file to extract chiral SMILES and atom topology")
     p_ins.add_argument("--mol", default=None, help="MOL or SDF file to extract chiral SMILES and atom topology")
     p_ins.add_argument("--json", action="store_true", help="Output JSON instead of readable table")
-    for name in ("draft-2d", "sync-labels", "validate", "build-excel", "build-fig1a", "render-3d", "build-combined", "build-word", "run-all"):
+    for name in ("draft-2d", "lock-numbering", "sync-labels", "validate", "build-excel", "build-fig1a", "render-3d", "build-combined", "build-word", "run-all"):
         p = sub.add_parser(name)
         p.add_argument("--spec", required=True, help="Path to single-source compound_spec.json")
         p.add_argument("--out-dir", required=True, help="Output directory")
         p.add_argument("--style", default="JACS风", help="Style preset: 'JACS风' (default: bold black COSY + preprint red HMBC) or 'JNP风'")
         p.add_argument("--overrides", default=None, help="Optional layout_overrides.json path")
         if name == "draft-2d":
-            p.add_argument("--no-numbers", action="store_true", help="Omit carbon number annotations on 2D draft")
+            p.add_argument("--with-numbers", action="store_true", help="Optionally pre-annotate carbon numbers on 2D draft (default: clean unnumbered structure)")
+            p.add_argument("--no-numbers", action="store_true", help="(Default) Emit clean unnumbered 2D structure")
             p.add_argument("--allow-invalid", action="store_true", help="Bypass strict validate gate before drawing 2D draft")
-        if name in ("sync-labels", "build-excel", "build-fig1a", "render-3d", "build-combined", "build-word", "run-all"):
-            p.add_argument("--user-cdxml", default=None, help="User-redrawn ChemDraw .cdxml (locks 2D coords, auto-syncs any edited carbon numbers to a versioned spec, & syncs 2D<->3D)")
+        if name in ("lock-numbering", "sync-labels", "build-excel", "build-fig1a", "render-3d", "build-combined", "build-word", "run-all"):
+            p.add_argument("--user-cdxml", default=None, help="User-finalized ChemDraw .cdxml (locks 2D coords; 0 labels -> auto-number cleanly; manual labels -> strict 5-rule verification gate -> *_spec_v2.json)")
         if name in ("build-fig1a", "render-3d", "build-combined", "run-all"):
             p.add_argument("--lock-structure", action="store_true", help="Lock all 2D atom & explicit-H coordinates (0.000 pt drift)")
             p.add_argument("--allow-h-nudge", action="store_true", help="Allow micro-adjusting explicit stereo Hs for extra arrow clearance")
@@ -6099,12 +6454,18 @@ def main():
     style_name, preset = load_preset(args.style)
     overrides = load_overrides(args.overrides)
 
-    # Apply Stage-2 User-Redrawn CDXML CLI hooks (auto-syncs any edited carbon numbers + locks 2D coords!)
+    # Apply Stage-2 User-Finalized CDXML Numbering Gate (locks 2D coords; 0 labels -> auto-number; manual labels -> strict 5-rule gate!)
     user_cdx = getattr(args, "user_cdxml", None)
     spec_path_eff = Path(args.spec).resolve()
+    num_cdx_preview: Path | None = None
+    num_png_preview: Path | None = None
     if user_cdx:
         user_cdx_p = Path(user_cdx).resolve()
-        spec, synced_p = sync_spec_labels_from_cdxml(spec, spec_path_eff, user_cdx_p, out_dir=out_dir)
+        want_preview = args.cmd in ("lock-numbering", "sync-labels")
+        spec, synced_p, num_cdx_preview, num_png_preview = sync_spec_labels_from_cdxml(
+            spec, spec_path_eff, user_cdx_p, out_dir=out_dir,
+            strict_gate=True, emit_numbered_preview=want_preview,
+        )
         if synced_p is not None:
             spec_path_eff = synced_p
         spec["structure_2d_cdxml"] = str(user_cdx_p)
@@ -6118,24 +6479,50 @@ def main():
 
     if args.cmd == "draft-2d":
         cmd_validate(spec, out_dir, strict_exit=not getattr(args, "allow_invalid", False))
-        cdx_p, png_p = cmd_draft_2d(spec, out_dir, with_numbers=not getattr(args, "no_numbers", False))
+        want_nums = bool(getattr(args, "with_numbers", False)) and not bool(getattr(args, "no_numbers", False))
+        cdx_p, png_p = cmd_draft_2d(spec, out_dir, with_numbers=want_nums)
         cid_s = str(spec.get("compound_id", "compound"))
         print("\n" + "=" * 68)
-        print(f"[NEXT-STEP HANDOFF] {cid_s} 带碳号 2D 草图已就绪")
+        print(f"[NEXT-STEP HANDOFF] {cid_s} 无编号 2D 结构已就绪（请先定画法，再锁定碳号）")
         print("-" * 68)
-        print(f"  * 2D 草图（可编辑碳号）：{cdx_p}")
-        print(f"  * 预览图：{png_p}")
-        print(f"  * 真源 JSON：{spec_path_eff}")
-        print("  -> 下一步建议（可切换低级/普通模型继续，最省额度）：")
-        print("     用 ChemDraw 打开 2D_Draft.cdxml 调整美观画法或修改碳号并保存，然后复制下方提示词一键出全套发文数据。")
-        print("  -> 可直接复制提示词（修改了 ChemDraw 后）：")
-        print(f'     用这个 ChemDraw "{cdx_p}" 结合 "{spec_path_eff}" 整理发文级别数据')
-        print("  -> 可直接复制提示词（不改图直接出全套）：")
-        print(f'     直接用 "{spec_path_eff}" 整理发文级别数据')
+        print(f"  * 无编号 2D 结构（可随意 Clean Up / 重画 / 替换为自己母版）：{cdx_p}")
+        print(f"  * 结构预览图：{png_p}")
+        print(f"  * 原始真源 JSON：{spec_path_eff}")
+        print("  -> 下一步（2 选 1，画布里只保留 1 个目标分子即可，普通/省额度模型就能接力）：")
+        print("     [方案 A · 推荐省心] 调完画法（或直接不改）不打任何碳号 → 让脚本基于你的画法自动贴齐准确碳号并锁定：")
+        print(f'       给这个 ChemDraw "{cdx_p}" 结合 "{spec_path_eff}" 自动编号并确认')
+        print("     [方案 B · 手动自编] 调完画法后，在 ChemDraw 中用文本框给全部碳原子打齐编号（支持 1 / 1' / C-1）→ 过严格验号门禁生成新版 JSON：")
+        print(f'       校验我手动编号的 ChemDraw "{cdx_p}" 并同步 "{spec_path_eff}"')
+        print("     [快捷直通] 若不需改编号，也可直接用定稿 ChemDraw 一步出发文全套（自动过门禁）：")
+        print(f'       用这个 ChemDraw "{cdx_p}" 结合 "{spec_path_eff}" 整理发文级别数据')
         print("=" * 68)
-    elif args.cmd == "sync-labels":
+    elif args.cmd in ("lock-numbering", "sync-labels"):
+        cid_s = str(spec.get("compound_id", "compound"))
         if not user_cdx:
-            raise SystemExit("ERROR: sync-labels requires --user-cdxml <FILE.cdxml>")
+            # Auto-generate unnumbered draft first if user passed no --user-cdxml, then auto-number it cleanly!
+            auto_cdx, _ = cmd_draft_2d(spec, out_dir, with_numbers=False)
+            spec, synced_p, num_cdx_preview, num_png_preview = sync_spec_labels_from_cdxml(
+                spec, spec_path_eff, auto_cdx, out_dir=out_dir,
+                strict_gate=True, emit_numbered_preview=True,
+            )
+            if synced_p is not None:
+                spec_path_eff = synced_p
+            user_cdx_eff = auto_cdx
+        else:
+            user_cdx_eff = Path(user_cdx).resolve()
+        cmd_validate(spec, out_dir, strict_exit=True)
+        print("\n" + "=" * 68)
+        print(f"[NEXT-STEP HANDOFF] {cid_s} 画法与碳编号已通过门禁锁定（可直接发文 / 超算）")
+        print("-" * 68)
+        print(f"  * 锁定画法 ChemDraw：{user_cdx_eff}")
+        if num_cdx_preview:
+            print(f"  * 带编号核对稿（仅想微调个别碳号可双击改数字后再验）：{num_cdx_preview}")
+        if num_png_preview:
+            print(f"  * 带编号预览图：{num_png_preview}")
+        print(f"  * 锁定真源 JSON：{spec_path_eff}")
+        print("  -> 可直接复制提示词（进入发文级全套整理）：")
+        print(f'     用这个 ChemDraw "{user_cdx_eff}" 结合 "{spec_path_eff}" 整理发文级别数据')
+        print("=" * 68)
     elif args.cmd == "validate":
         cmd_validate(spec, out_dir, strict_exit=True)
     elif args.cmd == "build-excel":

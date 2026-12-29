@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# NP NMR Suite v1.1.4 - macOS / Linux One-Click Installer & Doctor (Zero System Python + Bidirectional LSD-CEGAR)
+# NP NMR Suite v1.2.0 - macOS / Linux One-Click Installer & Doctor (Zero System Python + Bidirectional LSD-CEGAR)
 set -euo pipefail
 
 echo "========================================================================"
-echo "  NP NMR Suite v1.1.4 Installer & Doctor (macOS / Linux)"
+echo "  NP NMR Suite v1.2.0 Installer & Doctor (macOS / Linux)"
 echo "  Bidirectional LSD-CEGAR + Joint MILP + Auto SI 1D/2D NMR Bundle"
 echo "========================================================================"
 
@@ -203,5 +203,5 @@ fi
 
 echo ""
 echo "========================================================================"
-echo "  NP NMR Suite v1.1.4 installation complete! Restart Antigravity."
+echo "  NP NMR Suite v1.2.0 installation complete! Restart Antigravity."
 echo "========================================================================"

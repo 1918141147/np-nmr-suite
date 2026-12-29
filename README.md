@@ -1,4 +1,4 @@
-# NP NMR Suite (`v1.1.4`)
+# NP NMR Suite (`v1.2.0`)
 
 <p align="center">
   <strong>End-to-End Natural Product 1D/2D NMR Elucidation, Bidirectional LSD-CEGAR CASE Certification, Publication-Clean SI 1D/2D Export & Minimal-Crossing Figure/Table Curation Suite</strong>
@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.1.4-blue" alt="Release v1.1.4" />
+  <img src="https://img.shields.io/badge/release-v1.2.0-blue" alt="Release v1.2.0" />
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" />
   <img src="https://img.shields.io/badge/python-zero--setup%20via%20uv-orange" alt="Zero-setup Python via uv" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Cross-platform" />
@@ -40,7 +40,7 @@ Generated directly by **NP NMR Suite** via the **Bidirectional LSD-CEGAR + Joint
 
 ## Why NP NMR Suite?
 
-Most AI-assisted NMR workflows fail in three places: burning massive image tokens on raw spectra, producing tangled or spectroscopically insufficient HMBC figures, or breaking across different laptops and Python environments. **NP NMR Suite `v1.1.4`** solves the entire pipeline from raw FID/Mnova to editable journal deliverables and clean SI spectra:
+Most AI-assisted NMR workflows fail in three places: burning massive image tokens on raw spectra, producing tangled or spectroscopically insufficient HMBC figures, or breaking across different laptops and Python environments. **NP NMR Suite `v1.2.0`** solves the entire pipeline from raw FID/Mnova to editable journal deliverables and clean SI spectra:
 
 1. **Dual-Engine 1D/2D NMR Reader & Publication-Clean SI Exporter (`local-nmr-bridge v1.8.0`)**:
    - **MestReNova (`.mnova`, optional)**: Headless CLI reads 2D real matrices directly **even when `0` 2D peaks are stored**, preserving signed NOESY phase while keeping source `.mnova` files **100% byte-for-byte read-only**.
@@ -51,10 +51,13 @@ Most AI-assisted NMR workflows fail in three places: burning massive image token
      - **¹³C**: automatic `Metabonomics` auto-phasing on raw Bruker `fid` imports, multiplet-aware `±3.0 ppm` solvent center detection with exact 3-arg `Ref.Shift` + post-process verification (immune to large unreferenced shifts and isolated protic solvent impurities), empty-`BC.algorithm` + post-process `Whittaker` baseline guard (eliminating U-shaped baseline bowls on re-processed `.mnova` files), adaptive dilute-sample GSD sensitivity rescue + strict `≥4.0σ` real-matrix apex rescue (captures real carbons dwarfed by strong impurities without ever fabricating `<4σ` noise), spec-guided carbon claiming with `¹³C–¹⁹F`/`¹³C–³¹P` resolved doublet-arm support (`≥0.06 ppm`), spec-informed horizontal framing (never clips downfield carbonyls or HMBC F1), zero-wipeout fallback guard, and single center solvent peak labeling (`77.2 CDCl3` / `39.5 DMSO` / `49.0 MeOD`);
      - **Smart referencing & 2D cleanup**: preserves user manual solvent/TMS calibration without duplicating manual solvent labels; synchronizes unreferenced 2D `F1`/`F2` axes with the exact 1D referencing shift so 2D cross-peaks align 100% with linked external 1D traces; applies `Whittaker` baseline only to phase-sensitive 2D (`HSQC`/`NOESY`/`ROESY`/`TOCSY`, never magnitude `COSY`/`HMBC`) and `Regions2D` auto-phase on raw Bruker HSQC; normalizes oversized/crushed 2D contours (`lineWidth 0.65`, `scaling 1.38`), frames HSQC F1 tightly to protonated carbons, and exports new versioned `*_NMR_v1.mnova` + clean 1D `*_NMR_v1.txt` + 300-dpi cropped 1D & 2D PNGs with live `¹³C` coverage audit reporting.
      - *(Tip for MestReNova users: close any open desktop MestReNova window before running `NMR/` SI export; if MestReNova is not installed or busy, `run-all` gracefully skips `NMR/` without affecting any other deliverable.)*
-2. **Bidirectional LSD-CEGAR Global CASE Certification + Joint MILP Layout Engine (`nmr-pub-curator v1.1.4`)**:
+2. **Bidirectional LSD-CEGAR Global CASE Certification + Clean 3-Stage Numbering Gate + Joint MILP Layout Engine (`nmr-pub-curator v1.2.0`)**:
    - Feeds **all observed HMBC correlations** (`rows[*].hmbc_all`) into a single exact Mixed-Integer Linear Program (`SciPy HiGHS`, `~1.1` CPU cores) that **jointly optimizes** edge selection, curved Bezier routing, SAT arrowhead clearance, carbon-number placement, formal charges (`[O+]`/`[N+]`), reversed wedges, and explicit-H/`NH₂` takeoff — using classic journal styling (**bold black COSY `#000000` + crimson-red HMBC `#CC1E25`**) and silent **ChemDraw COM 1200-dpi native PNG rendering** on Windows (with proportional pure-Python fallback on macOS/Linux).
    - **Optional Bidirectional LSD-CEGAR (`--cegar auto`)**: When official **LSD 3.5.3** is installed (see [Optional LSD 3.5.3 Setup](#optional-enabling-bidirectional-lsd-cegar-lsd-353-setup) below), automatically verifies exact constitutional-isomer equivalence between the compact drawn HMBC subset and the full experimental table, and logs any proton-deficient blind-zone skeletal bonds into the Word review appendix. **When LSD is not installed, `run-all` seamlessly falls back to Local Joint MILP with zero errors.**
-   - **Stage-2 Human-in-the-Loop Structure & Numbering Lock (`draft-2d` → `--user-cdxml` + `sync-labels`)**: Automatically emits a numbered 2D draft (`<id>_2D_Draft.cdxml/.png`) after elucidation so you can refine 2D geometry or carbon numbering in ChemDraw; edited numbers sync back into a versioned `*_spec_v2.json` via topology isomorphism, coordinates lock with **`0.000 pt` drift** (optionally `--preserve-user-style`), the 3D PyMOL camera Kabsch-aligns automatically, and every step ends with a copy-paste `[NEXT-STEP HANDOFF]` card.
+   - **Clean 3-Stage Structure & Numbering Gate (`draft-2d` → `lock-numbering` → `run-all`)**:
+     - **Stage 1 (`draft-2d`)**: Emits a **clean UNNUMBERED** `<id>_2D_Draft.cdxml/.png` (0 loose textboxes) so you can freely run ChemDraw `Clean Up Structure`, redraw half the structure, or replace it with your own house drawing with zero floating-label risk.
+     - **Stage 2 (`lock-numbering`)**: Choose **Option A** (hand back unnumbered `.cdxml` → locks coordinates with `0.000 pt` drift and stamps clean outward-bisector numbers onto `<id>_2D_Numbered.cdxml/.png`) OR **Option B** (manually number all carbons supporting `1`, `1'`, `C-1`, `C1` → enforces 5 hard checks: single structure, `Structure-Diff`, 0 floating labels, 0 duplicates/overcrowded carbons, and 100% carbon coverage before saving versioned `*_spec_v2.json`).
+     - **Stage 3 (`run-all`)**: Strips temporary manual labels from plain `<id>_Structure.cdxml`, Kabsch-aligns 3D PyMOL to your locked 2D orientation, and prints a verbatim `[NEXT-STEP HANDOFF]` card pointing straight to the locked `*_spec(_v2).json` for downstream DP4+/ECD calculations.
 3. **One-Command 9-Deliverable Publication Package**:
    - Full-stereochemistry plain ACS Document 1996 **`.cdxml` + 600-dpi `.png`**
    - Editable minimal-crossing **COSY/HMBC `.cdxml`** (strict ACS Document 1996 `14.4 pt` bonds)
@@ -71,11 +74,13 @@ Most AI-assisted NMR workflows fail in three places: burning massive image token
 
 ---
 
-## Quick Installation
+## Quick Installation & Upgrading
+
+> **Upgrading from an older version (`v1.0` / `v1.1.x`)**: Simply extract the new archive and re-run the installer (or overwrite the two skill folders for DSH/Codex/Claude/Cursor). Existing `tools/lsd/` binaries and `uv`/PyMOL caches are automatically preserved — upgrades finish in ~10 seconds without re-downloading Python or PyMOL!
 
 ### Option A: One-Click Install for Antigravity (Recommended)
 
-Download [`np-nmr-suite-v1.1.4.zip`](https://github.com/1918141147/np-nmr-suite/releases/latest) (or clone this repo), extract it, and run:
+Download the latest release archive (e.g., `np-nmr-suite-v1.2.0.zip` or colleague `all-in-one` bundle), **extract all files first**, and run:
 
 - **Windows**: Double-click **`一键安装插件.bat`** (auto-copies plugin to `%USERPROFILE%\.gemini\config\plugins\np-nmr-suite`, preserves any existing `tools/lsd/` on upgrades, checks/installs `uv`, optionally uses Tsinghua PyPI mirror, runs both `doctor` checks + Menthol MILP test + PyMOL 600-dpi pre-warming, and auto-detects MestReNova).
 - **macOS / Linux**:
@@ -182,7 +187,7 @@ np-nmr-suite/
 ├── 一键安装插件.bat                        # Windows one-click installer (Latest)
 ├── install_windows.ps1                    # Windows PowerShell installer (UTF-8 BOM)
 ├── install_macos_linux.sh                 # macOS / Linux installer (LF)
-├── np-nmr-suite/                          # Latest (v1.1.4) self-contained plugin
+├── np-nmr-suite/                          # Latest (v1.2.0) self-contained plugin
 │   ├── plugin.json
 │   ├── standalone/3D_NOESY_Studio_Standalone.html
 │   └── skills/

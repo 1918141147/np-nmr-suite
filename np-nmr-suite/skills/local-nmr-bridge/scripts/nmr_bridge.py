@@ -9,7 +9,7 @@
 #     "rdkit>=2024.3,<2026.9",
 # ]
 # ///
-"""Unified dual-engine local NMR bridge for NP NMR Suite (v1.0.0-share).
+"""Unified dual-engine local NMR bridge for NP NMR Suite (v1.8.0).
 
 Zero-Python-setup compatible via `uv run` (PEP 0723). Supports BOTH:
   - MestReNova 12/14/15+ (.mnova via headless CLI, auto-discovered via Windows registry / macOS / PATH / MNOVA_EXE)
@@ -50,7 +50,7 @@ if str(THIS_DIR) not in sys.path:
 import bruker_engine  # noqa: E402
 
 
-BRIDGE_VERSION = "1.0.0"
+BRIDGE_VERSION = "1.8.0"
 MNOVA_SCRIPT = THIS_DIR / "mnova_bridge.qs"
 
 

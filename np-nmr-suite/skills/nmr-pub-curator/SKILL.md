@@ -1,20 +1,21 @@
 ---
 name: nmr-pub-curator
 description: >-
-  Publication-grade 2D NMR data curation and figure generation workflow (v1.1.4) for
+  Publication-grade 2D NMR data curation and figure generation workflow (v1.2.0) for
   natural products and organic small molecules. Powered by Bidirectional LSD-CEGAR
   global CASE certification (auto-enabled when LSD 3.5.3 is installed, with seamless
   fallback to Local Joint MILP) and minimal-crossing HMBC selection & layout (3x
-  lossless acceleration) with Stage-2 draft-2d review and locked user-redrawn
-  ChemDraw (.cdxml) support (0.000 pt drift, --preserve-user-style native XML
-  overlay, Kabsch 2D-to-3D PyMOL sync). Builds 100%-synced Excel NMR tables, ACS
+  lossless acceleration) with Clean 3-Stage Structure & Numbering Gate (Stage 1
+  unnumbered 2D draft -> Stage 2 lock-numbering auto or strict 5-rule manual check ->
+  Stage 3 locked user-redrawn ChemDraw .cdxml with 0.000 pt drift,
+  --preserve-user-style native XML overlay, and Kabsch 2D-to-3D PyMOL sync). Builds 100%-synced Excel NMR tables, ACS
   1996 plain structure + COSY/HMBC CDXML/SVG/PDF, PyMOL 600-dpi 3D NOESY overlays
   (with pure-Python fallback), native editable PPTX, offline interactive 3D HTML
   studio, and journal-ready Word (.docx) drafts in selectable "JACS风" or "JNP风"
   presets.
 ---
 
-# NP NMR Publication Curator (`nmr-pub-curator`, v1.1.4)
+# NP NMR Publication Curator (`nmr-pub-curator`, v1.2.0)
 
 Single-source publication CLI (`scripts/nmr_pub_cli.py`, zero system Python required via `uv run` with version-pinned dependencies) powered by the **Bidirectional LSD-CEGAR + Joint MILP HMBC Layout Engine (`scripts/hmbc_layout_engine/`)** (auto-runs global LSD 3.5.3 isomer equivalence certification whenever `lsd` is installed via `LSD_BIN_DIR` or `PATH`, and gracefully falls back to Local Joint MILP with zero error when LSD is absent), producing 100%-synced **Full-Stereo Plain Structure (`<id>_Structure.cdxml/.png`) + Excel Table 1 + ACS 1996 minimal-crossing COSY/HMBC `.cdxml` + PyMOL 600-dpi 3D NOESY `.pdf`/`.png` + Editable `.pptx` + Offline `3D_NOESY_Studio.html` + Journal `.docx` (with CASE/CEGAR & blind-zone review notes)** (all intermediates tucked in `_build/`). Default style: **`JACS风`** (optional **`JNP风`**); default HMBC mode: **`auto_aesthetic`** (minimal-crossing + 100% structural pinning from full `rows[*].hmbc_all`).
 
@@ -24,22 +25,29 @@ Single-source publication CLI (`scripts/nmr_pub_cli.py`, zero system Python requ
 
 ### Route A — Standard New-Compound Handoff (`*_spec.json` already exists — Fast Path!)
 1. **Locate `*_spec.json`** in the user-provided folder (or reuse the one just created in this chat). **Do NOT `read_file` the entire large JSON into context** unless `validate` reports errors — pass its path straight to the CLI!
-2. **Stage-2 Human-in-the-Loop Structure & Numbering Gate** (auto-run right after `local-nmr-bridge` 2D elucidation, OR whenever the user wants to inspect/tweak 2D layout or carbon numbers in ChemDraw first):
-   ```powershell
-   uv run "<skill_dir>/scripts/nmr_pub_cli.py" draft-2d --spec "<SPEC.json>" --out-dir "<OUT_DIR>"
-   ```
-   Emits `<id>_2D_Draft.cdxml` + `<id>_2D_Draft.png` **with editable carbon numbers pre-annotated**. Show `<id>_2D_Draft.png` and pause briefly if the user wants to tweak 2D layout or carbon numbers in ChemDraw: geometry-only tweaks preserve 100% atom mapping via topology isomorphism; edited carbon numbers auto-sync into a new versioned `_spec_v2.json` via `--user-cdxml`.
-3. **Run full pipeline in ONE command** (default style: **`JACS风` = bold black COSY `#000000` + preprint crimson red HMBC `#CC1E25`**, pure black Word prose with **black-text yellow-highlighted** missing placeholders; auto-exports `NMR/` SI 1D+2D bundle whenever `nmr_source_path` & Mnova are available):
+2. **Stage-1 Clean Unnumbered 2D Structure & Stage-2 Mandatory Numbering Lock Gate** (auto-run right after `local-nmr-bridge` 2D elucidation, OR whenever starting a new compound):
+   - **Stage 1 (`draft-2d`)**: Emits a **clean UNNUMBERED** `<id>_2D_Draft.cdxml` + `<id>_2D_Draft.png` (ZERO loose carbon-number textboxes, so the user can freely `Clean Up Structure`, delete/redraw half the molecule, or replace the entire file with their own ChemDraw template without ever causing floating-label swaps!).
+     ```powershell
+     uv run "<skill_dir>/scripts/nmr_pub_cli.py" draft-2d --spec "<SPEC.json>" --out-dir "<OUT_DIR>"
+     ```
+   - **Stage 2 (`lock-numbering`)**: Once the user finalizes their ChemDraw layout (only 1 target molecule on canvas), lock carbon numbering via ONE of two clean modes BEFORE publication or QC calculations:
+     ```powershell
+     uv run "<skill_dir>/scripts/nmr_pub_cli.py" lock-numbering --spec "<SPEC.json>" --user-cdxml "<USER.cdxml>" --out-dir "<OUT_DIR>"
+     ```
+     - **Option A (Unnumbered `.cdxml` → Auto-Numbering)**: 0 manual labels → locks user's 2D coordinates (`0.000 pt` drift), stamps clean outward-bisector carbon numbers from `spec.json` onto `<id>_2D_Numbered.cdxml/.png` for quick inspection, and passes straight to Stage 3!
+     - **Option B (User-Numbered `.cdxml` → Strict 5-Rule Verification Gate)**: User manually numbers ALL carbons (supports `1`, `1'`, `C-1`, `C1`) → CLI enforces **0 multi-structure canvases, exact `Structure-Diff` connectivity match, 0 floating/`Clean-Up`-displaced labels, 0 overcrowded carbons, 0 duplicates, and 100% carbon coverage** (`Exit 1` hard block if anything is missing/wrong!). Only when 100% valid does it write a new versioned `*_spec_v2.json` (original preserved) and emit `[NEXT-STEP HANDOFF]`!
+3. **Stage-3 Run full pipeline in ONE command** (default style: **`JACS风` = bold black COSY `#000000` + preprint crimson red HMBC `#CC1E25`**, pure black Word prose with **black-text yellow-highlighted** missing placeholders; auto-exports `NMR/` SI 1D+2D bundle whenever `nmr_source_path` & Mnova are available; passing `--user-cdxml` automatically enforces the exact same Stage-2 Numbering Lock Gate and strips temporary labels from plain `<id>_Structure.cdxml`!):
    ```powershell
    # Standard run (uses spec's structure_2d_cdxml or auto-2D, JACS风 default; auto-exports NMR/ when Mnova + nmr_source_path exist):
    uv run "<skill_dir>/scripts/nmr_pub_cli.py" run-all --spec "<SPEC.json>" --out-dir "<OUT_DIR>" --style JACS风
 
-   # With user-redrawn ChemDraw .cdxml (0.000 pt structure lock; add --preserve-user-style for native XML overlay):
+   # With user-finalized ChemDraw .cdxml (enforces Numbering Gate + 0.000 pt structure lock; add --preserve-user-style for native XML overlay):
    uv run "<skill_dir>/scripts/nmr_pub_cli.py" run-all --spec "<SPEC.json>" --user-cdxml "<USER.cdxml>" --out-dir "<OUT_DIR>" --style JACS风
    ```
    - **Auto `NMR/` SI Subfolder**: `run-all` automatically invokes `local-nmr-bridge analyze-1d` into `<OUT_DIR>/NMR/` to save a new versioned `<id>_NMR_v1.mnova` (spec-guided 1D ¹H/¹³C peak-picked/integrated/referenced + clean SI-framed 2D pages with zero 2D peak clutter), clean 1D `<id>_NMR_v1.txt`, and 300 dpi whitespace-trimmed PNGs for ALL 1D+2D pages (gracefully skipped with a note if Mnova is unavailable or GUI-locked; pass `--no-nmr-export` to skip explicitly).
    - **Natural-Language Intent Translation (NEVER dump CLI flag menus to the user — translate plain speech quietly!)**:
-     - “先出 2D 草稿让我改一下画法” → `draft-2d`
+     - “先出无编号 2D 草稿让我改画法” → `draft-2d`
+     - “给这个 ChemDraw 自动编号并确认” / “校验我手动编号的 ChemDraw 并同步 JSON” → `lock-numbering --user-cdxml <file>`
      - “用我重画的 cdxml，按默认（JACS）画风出全套” → `run-all --user-cdxml <file>`
      - “保留我原图自己的画风/字体，不要改样式” → add `--preserve-user-style`
      - “换成 JNP 蓝箭头 / 黑粗 COSY” → add `--style JNP风`
