@@ -627,11 +627,9 @@ def _audit_stereo_and_chem_gates(
                 except Exception:
                     pass
             dh_s = str(r.get("dH") or "")
-            for par_blk in re.findall(r"\(([^()]+)\)", dh_s):
-                for num in re.findall(r"\d+(?:\.\d+)?", par_blk):
-                    jv = float(num)
-                    if 1.0 <= jv <= 22.0:
-                        j_by_lbl.setdefault(t, []).append(jv)
+            j_vals = _parse_dh_j_constants(dh_s)
+            if j_vals:
+                j_by_lbl.setdefault(t, []).extend(j_vals)
 
     # --- Gate 6B: Physical NMR Double-Bond Evidence (3J, allylic dC, cross-C=C NOESY) ---
     for b_cip, u, v, lu, lv, cip in dbond_info:
@@ -763,12 +761,12 @@ def _audit_stereo_and_chem_gates(
                     f"but SMILES places them TRANS (opposite sides of rigid C=C plane)!"
                 )
 
-    # Gate 6C-1: Wiseman-Bredt bridgehead double bond check (largest cycle S containing u=v in bridged unit <= 7)
+    # Gate 6C-1: Wiseman-Bredt bridgehead double bond check (largest cycle S containing u=v in EACH bridged unit <= 7)
     # Collect all bridged pairs (r1, r2) sharing >=3 atoms; for each double bond on a bridgehead,
-    # compute the largest simple cycle size S across {r1, r2, symmetric-diff perimeter} that contains BOTH u and v.
-    # Only flag if the MAXIMUM such cycle size across all bridged units containing u=v is <= 7
-    # (allows bicyclo[3.3.1]non-1-ene S=8 & taxane S=10; blocks [2.2.1] S=6, [2.2.2] S=6, [3.2.1] S=7).
-    bredt_max_s: dict[int, int] = {}
+    # compute the largest simple cycle size S across {r1, r2, symmetric-diff perimeter} that contains BOTH u and v,
+    # then take MIN across all locking bridged units containing u=v so an external macrocycle cannot hide a strained cage <= 7
+    # (allows bicyclo[3.3.1]non-1-ene S=8 & taxane S=10; blocks [2.2.1] S=6, [2.2.2] S=6, [3.2.1] S=7 even inside a macrocycle).
+    bredt_min_s: dict[int, int] = {}
     bredt_lbls: dict[int, tuple[str, str]] = {}
     for i_r in range(len(atom_rings)):
         for j_r in range(i_r + 1, len(atom_rings)):
@@ -793,16 +791,161 @@ def _audit_stereo_and_chem_gates(
                     s_cand = max((len(c) for c in cycles if u in c and v in c), default=0)
                     if s_cand > 0:
                         bid = b_uv.GetIdx()
-                        bredt_max_s[bid] = max(bredt_max_s.get(bid, 0), s_cand)
+                        bredt_min_s[bid] = min(bredt_min_s[bid], s_cand) if bid in bredt_min_s else s_cand
                         bredt_lbls[bid] = (lu, lv)
-    for bid, s_max in bredt_max_s.items():
-        if s_max <= 7:
+    for bid, s_min in bredt_min_s.items():
+        if s_min <= 7:
             lu, lv = bredt_lbls[bid]
             warnings.append(
-                f"[ChemGate-Bredt] Anti-Bredt bridgehead double bond C{lu}=C{lv} in strained bridged system (Wiseman S={s_max} <= 7)!"
+                f"[ChemGate-Bredt] Anti-Bredt bridgehead double bond C{lu}=C{lv} in strained bridged system (Wiseman S={s_min} <= 7)!"
             )
 
     return warnings, advisories, double_bonds_cip
+
+
+_J_MULT_INSIDE_RE = re.compile(
+    r"(?:\bJ\b|Hz|\b(?:dddd|ddd|ddt|ddq|dd|dt|dq|td|tq|qd|qt|septd|sept|quint|d|t|q)\b)",
+    re.IGNORECASE,
+)
+_J_MULT_PREFIX_RE = re.compile(
+    r"\b(?:dddd|ddd|ddt|ddq|dd|dt|dq|td|tq|qd|qt|septd|sept|quint|d|t|q)\s*,?\s*$",
+    re.IGNORECASE,
+)
+_J_NON_COUPLING_RE = re.compile(r"\b(?:overlap(?:ped)?|br\s*s|br\s*m|multiplet|m)\b", re.IGNORECASE)
+
+
+def _parse_dh_j_constants(dh_text: object) -> list[float]:
+    """Parse 1H-1H J coupling constants (1.0..22.0 Hz) from JNP ('d (15.8)') or JMC ('(1H, d, J = 15.8 Hz)') dH strings."""
+    s = str(dh_text or "")
+    out: list[float] = []
+    for m in re.finditer(r"\(([^()]+)\)", s):
+        pb = m.group(1)
+        prefix = s[: m.start()].rstrip()
+        has_inside = bool(_J_MULT_INSIDE_RE.search(pb))
+        has_prefix = bool(_J_MULT_PREFIX_RE.search(prefix)) and not bool(_J_NON_COUPLING_RE.search(pb))
+        if not (has_inside or has_prefix):
+            continue
+        pb_clean = re.sub(r"\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?", " ", pb)
+        pb_clean = re.sub(r"\b\d+\s*[Hh]\b", " ", pb_clean)
+        for num in re.findall(r"\d+(?:\.\d+)?", pb_clean):
+            jv = float(num)
+            if 1.0 <= jv <= 22.0:
+                out.append(jv)
+    return out
+
+
+def _validate_spec_v2_contract(spec: dict, base_mol: Chem.Mol) -> tuple[list[str], list[str]]:
+    """Layer 7: Validate optional spec_v2 fields (spec_schema_version, lifecycle, qc_results).
+    100% backward-compatible with legacy v1 specs (returns empty lists when v2 blocks are absent).
+    """
+    warns: list[str] = []
+    advs: list[str] = []
+
+    ver = spec.get("spec_schema_version")
+    if ver is not None and (not isinstance(ver, str) or ver not in ("1.0", "2.0")):
+        warns.append(f"[SpecContract] Invalid spec_schema_version={ver!r} (expected '1.0' or '2.0').")
+
+    lifecycle = spec.get("lifecycle")
+    if lifecycle is not None:
+        if not isinstance(lifecycle, dict):
+            warns.append("[SpecContract] 'lifecycle' must be a JSON object.")
+        else:
+            st = lifecycle.get("stage")
+            valid_st = ("elucidated", "numbering_locked", "qc_dp4_done", "qc_ecd_done", "pub_finalized")
+            if st is not None and st not in valid_st:
+                warns.append(f"[SpecContract] Invalid lifecycle.stage={st!r} (expected one of {valid_st}).")
+            if lifecycle.get("history") is not None and not isinstance(lifecycle.get("history"), list):
+                warns.append("[SpecContract] 'lifecycle.history' must be a list.")
+
+    qc = spec.get("qc_results")
+    if qc is None:
+        return warns, advs
+    if not isinstance(qc, dict):
+        warns.append("[SpecContract] 'qc_results' must be a JSON object.")
+        return warns, advs
+
+    cver = qc.get("contract_version")
+    if cver is not None and str(cver) != "1.0":
+        warns.append(f"[SpecContract] Unsupported qc_results.contract_version={cver!r} (expected '1.0').")
+
+    m_base = Chem.Mol(base_mol)
+    for a in m_base.GetAtoms():
+        a.SetAtomMapNum(0)
+    base_formula = str(spec.get("formula") or "").strip() or rdMolDescriptors.CalcMolFormula(m_base)
+    base_conn = Chem.MolToSmiles(m_base, isomericSmiles=False, canonical=True)
+
+    def _chk_smi(tag: str, val: object) -> None:
+        if not val:
+            return
+        if not isinstance(val, str):
+            warns.append(f"[SpecContract] {tag} must be a SMILES string.")
+            return
+        qm = Chem.MolFromSmiles(val)
+        if qm is None:
+            warns.append(f"[SpecContract] {tag} is not a valid RDKit SMILES: {val!r}")
+            return
+        for a in qm.GetAtoms():
+            a.SetAtomMapNum(0)
+        qf = rdMolDescriptors.CalcMolFormula(qm)
+        qconn = Chem.MolToSmiles(qm, isomericSmiles=False, canonical=True)
+        if base_formula and qf != base_formula:
+            warns.append(f"[SpecContract] {tag} formula mismatch: QC gives {qf}, spec expects {base_formula}!")
+        elif qconn != base_conn:
+            warns.append(f"[SpecContract] {tag} heavy-atom connectivity differs from spec['smiles'] (must only refine stereochemistry)!")
+
+    def _chk_pct(tag: str, val: object) -> None:
+        if val is None:
+            return
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 100.0):
+            warns.append(f"[SpecContract] {tag}={val!r} must be a number in [0, 100].")
+
+    dp4 = qc.get("dp4")
+    if dp4 is not None:
+        if not isinstance(dp4, dict):
+            warns.append("[SpecContract] 'qc_results.dp4' must be a JSON object.")
+        else:
+            bank = dp4.get("bank")
+            if bank is not None and bank not in ("QM", "xTB", "MM"):
+                warns.append(f"[SpecContract] Invalid qc_results.dp4.bank={bank!r} (expected 'QM', 'xTB', or 'MM').")
+            _chk_pct("qc_results.dp4.winner_full_prob_pct", dp4.get("winner_full_prob_pct"))
+            _chk_pct("qc_results.dp4.dft_lowest_boltzmann_pct", dp4.get("dft_lowest_boltzmann_pct"))
+            all_p = dp4.get("all_isomers_prob_pct")
+            if all_p is not None:
+                if not isinstance(all_p, dict):
+                    warns.append("[SpecContract] 'qc_results.dp4.all_isomers_prob_pct' must be a dict.")
+                else:
+                    for k, v in all_p.items():
+                        _chk_pct(f"qc_results.dp4.all_isomers_prob_pct[{k}]", v)
+            _chk_smi("qc_results.dp4.winner_smiles_mapped", dp4.get("winner_smiles_mapped"))
+
+    ecd = qc.get("ecd")
+    if ecd is not None:
+        if not isinstance(ecd, dict):
+            warns.append("[SpecContract] 'qc_results.ecd' must be a JSON object.")
+        else:
+            ae = ecd.get("assigned_enantiomer")
+            if ae is not None and ae not in ("primary", "enantiomer", "unassigned"):
+                warns.append(f"[SpecContract] Invalid qc_results.ecd.assigned_enantiomer={ae!r}.")
+            cos_v = ecd.get("cosine_similarity")
+            if cos_v is not None and (isinstance(cos_v, bool) or not isinstance(cos_v, (int, float)) or not (-1.0 <= float(cos_v) <= 1.0)):
+                warns.append(f"[SpecContract] qc_results.ecd.cosine_similarity={cos_v!r} must be in [-1.0, 1.0].")
+            _chk_pct("qc_results.ecd.dft_lowest_boltzmann_pct", ecd.get("dft_lowest_boltzmann_pct"))
+            _chk_smi("qc_results.ecd.assigned_smiles_mapped", ecd.get("assigned_smiles_mapped"))
+
+    d3d = qc.get("dft_3d_conformer")
+    if d3d is not None:
+        if not isinstance(d3d, dict):
+            warns.append("[SpecContract] 'qc_results.dft_3d_conformer' must be a JSON object.")
+        else:
+            if d3d.get("source_stage") is not None and d3d.get("source_stage") not in ("dp4", "ecd", "opt"):
+                warns.append(f"[SpecContract] Invalid qc_results.dft_3d_conformer.source_stage={d3d.get('source_stage')!r}.")
+            _chk_pct("qc_results.dft_3d_conformer.boltzmann_pct", d3d.get("boltzmann_pct"))
+            for tag_p in ("xyz_path", "mol_path"):
+                vp = d3d.get(tag_p)
+                if vp and isinstance(vp, str) and not os.path.isfile(vp):
+                    advs.append(f"[SpecContract] qc_results.dft_3d_conformer.{tag_p} not found locally: {vp}")
+
+    return warns, advs
 
 
 def cmd_validate(spec: dict, out_dir: Path, strict_exit: bool = False) -> dict:
@@ -1047,6 +1190,11 @@ def cmd_validate(spec: dict, out_dir: Path, strict_exit: bool = False) -> dict:
     warnings.extend(l6_warns)
     advisories.extend(l6_advs)
 
+    # --- Layer 7: Optional spec_v2 / qc_results bridge contract integrity check ---
+    l7_warns, l7_advs = _validate_spec_v2_contract(spec, mol)
+    warnings.extend(l7_warns)
+    advisories.extend(l7_advs)
+
     cosy_set_v = {frozenset((_norm_nmr_lbl(x[0]), _norm_nmr_lbl(x[1]))) for x in fig1a_cosy_cur if len(x) == 2}
     redundant_2bond = [
         f"{s}->{d}" for s, d in fig1a_hmbc_cur
@@ -1061,6 +1209,8 @@ def cmd_validate(spec: dict, out_dir: Path, strict_exit: bool = False) -> dict:
 
     report = {
         "ok": len(warnings) == 0,
+        "spec_schema_version": str(spec.get("spec_schema_version") or "1.0"),
+        "has_qc_results": isinstance(spec.get("qc_results"), dict),
         "compound_id": spec["compound_id"],
         "formula_spec": spec["formula"],
         "formula_smiles": calc_formula,

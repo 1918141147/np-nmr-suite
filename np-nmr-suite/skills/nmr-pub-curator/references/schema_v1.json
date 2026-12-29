@@ -1,9 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "NP NMR Publication Kit Single-Source Compound Spec v1",
+  "title": "NP NMR Publication Kit Single-Source Compound Spec (v1 / v2 QC-Bridge Compatible)",
   "type": "object",
   "required": ["compound_id", "formula", "smiles", "solvent", "freq_h_mhz", "freq_c_mhz", "rows", "fig1a_cosy", "fig1a_hmbc", "fig1b_noesy"],
   "properties": {
+    "spec_schema_version": {
+      "type": "string",
+      "enum": ["1.0", "2.0"],
+      "description": "Optional schema version ('1.0' legacy default if omitted; '2.0' enables standardized qc_results and lifecycle blocks for bidirectional NMR <-> QC/HPC handoff)."
+    },
     "compound_id": { "type": "string", "description": "Compound number or short identifier, e.g. '1' or '(-)-Menthol'" },
     "compound_name": { "type": "string", "description": "Optional full chemical/trivial name" },
     "formula": { "type": "string", "description": "Molecular formula, e.g. 'C10H20O'" },
@@ -127,6 +132,103 @@
       "type": "object",
       "description": "Optional physical constants; missing keys automatically render bracketed placeholders [xxx] in Experimental"
     },
-    "xray_data": { "type": "string", "description": "Optional crystallographic Experimental paragraph" }
+    "xray_data": { "type": "string", "description": "Optional crystallographic Experimental paragraph" },
+    "lifecycle": {
+      "type": "object",
+      "description": "Optional compound elucidation-to-publication lifecycle metadata (spec_v2).",
+      "properties": {
+        "stage": {
+          "type": "string",
+          "enum": ["elucidated", "numbering_locked", "qc_dp4_done", "qc_ecd_done", "pub_finalized"]
+        },
+        "updated_at": { "type": "string" },
+        "parent_spec_path": { "type": "string" },
+        "history": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "qc_results": {
+      "type": "object",
+      "description": "Optional deterministic quantum-chemistry handback contract from auto-ecd-dp4 (spec_v2). 100% optional for pure NMR specs.",
+      "properties": {
+        "contract_version": { "type": "string", "enum": ["1.0"] },
+        "hpc_project_slug": { "type": "string" },
+        "updated_at": { "type": "string" },
+        "source_spec_path": { "type": "string" },
+        "dp4": {
+          "type": "object",
+          "properties": {
+            "completed": { "type": "boolean" },
+            "bank": { "type": "string", "enum": ["QM", "xTB", "MM"] },
+            "level": { "type": "string" },
+            "opt_method": { "type": "string" },
+            "energy_scheme": { "type": "string" },
+            "solvent": { "type": "string" },
+            "halo_dp4_used": { "type": "boolean" },
+            "winner_isomer_id": { "type": "string" },
+            "winner_label": { "type": "string" },
+            "winner_stereo_descriptor": { "type": "string" },
+            "winner_smiles_mapped": { "type": "string" },
+            "winner_full_prob_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+            "all_isomers_prob_pct": { "type": "object" },
+            "high_severity_warnings": { "type": "integer", "minimum": 0 },
+            "dft_lowest_xyz_path": { "type": ["string", "null"] },
+            "dft_lowest_mol_path": { "type": ["string", "null"] },
+            "dft_lowest_conformer_id": { "type": ["string", "null"] },
+            "dft_lowest_boltzmann_pct": { "type": ["number", "null"] },
+            "package_dir": { "type": ["string", "null"] },
+            "docx_path": { "type": ["string", "null"] },
+            "pptx_path": { "type": ["string", "null"] },
+            "fig_regression_png": { "type": ["string", "null"] },
+            "fig_bars_png": { "type": ["string", "null"] },
+            "fig_si_errors_png": { "type": ["string", "null"] },
+            "audit_xlsx_path": { "type": ["string", "null"] },
+            "classic_2015_xlsx_path": { "type": ["string", "null"] },
+            "official_2023_xlsx_path": { "type": ["string", "null"] }
+          }
+        },
+        "ecd": {
+          "type": "object",
+          "properties": {
+            "completed": { "type": "boolean" },
+            "opt_method": { "type": "string" },
+            "tddft_method": { "type": "string" },
+            "solvent": { "type": "string" },
+            "energy_scheme": { "type": "string" },
+            "assigned_enantiomer": { "type": "string", "enum": ["primary", "enantiomer", "unassigned"] },
+            "assigned_stereo_descriptor": { "type": "string" },
+            "assigned_smiles_mapped": { "type": "string" },
+            "cosine_similarity": { "type": ["number", "null"], "minimum": -1, "maximum": 1 },
+            "energy_shift_ev": { "type": ["number", "null"] },
+            "sigma_ev": { "type": ["number", "null"] },
+            "n_conformers_gt1pct": { "type": ["integer", "null"], "minimum": 0 },
+            "dft_lowest_xyz_path": { "type": ["string", "null"] },
+            "dft_lowest_mol_path": { "type": ["string", "null"] },
+            "dft_lowest_conformer_id": { "type": ["string", "null"] },
+            "dft_lowest_boltzmann_pct": { "type": ["number", "null"] },
+            "package_dir": { "type": ["string", "null"] },
+            "docx_path": { "type": ["string", "null"] },
+            "pptx_path": { "type": ["string", "null"] },
+            "fig_mirror_png": { "type": ["string", "null"] },
+            "audit_xlsx_path": { "type": ["string", "null"] }
+          }
+        },
+        "dft_3d_conformer": {
+          "type": "object",
+          "description": "Canonical highest-priority DFT 3D conformer promoted for 600-dpi PyMOL 3D NOESY rendering.",
+          "properties": {
+            "xyz_path": { "type": ["string", "null"] },
+            "mol_path": { "type": ["string", "null"] },
+            "conformer_id": { "type": ["string", "null"] },
+            "method_note": { "type": "string" },
+            "boltzmann_pct": { "type": ["number", "null"] },
+            "source_stage": { "type": "string", "enum": ["dp4", "ecd", "opt"] },
+            "enantiomer_inverted": { "type": "boolean" }
+          }
+        }
+      }
+    }
   }
 }
