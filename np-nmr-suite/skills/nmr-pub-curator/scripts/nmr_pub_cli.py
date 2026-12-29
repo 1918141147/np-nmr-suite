@@ -13,7 +13,7 @@
 #     "lxml>=4.9,<6",
 # ]
 # ///
-"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.2.0).
+"""NP NMR Publication Kit — Unified Single-Source CLI (`nmr_pub_cli.py`, v1.3.0).
 
 Subcommands:
     doctor          Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health
@@ -91,7 +91,7 @@ except Exception as _milp_imp_err:
     _HMBC_MILP_IMPORT_ERR = str(_milp_imp_err)
 
 SKILL_DIR = SCRIPT_DIR.parent
-CLI_VERSION = "1.2.0"
+CLI_VERSION = "1.3.0"
 PRESETS_PATH = SKILL_DIR / "references" / "style_presets.json"
 PYMOL_WORKER = SCRIPT_DIR / "pymol_render_worker.py"
 
@@ -6198,7 +6198,7 @@ def cmd_build_structure(
         )
     xml = f'''<?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >
-<CDXML CreationProgram="np-nmr-suite-v1.2.0"
+<CDXML CreationProgram="np-nmr-suite-v1.3.0"
  BondLength="14.4" BondSpacing="18" ChainAngle="120"
  LineWidth="0.68" BoldWidth="1.85" MarginWidth="1.6" HashSpacing="2.5"
  LabelFont="3" LabelSize="10" CaptionFont="3" CaptionSize="10"
@@ -7225,7 +7225,7 @@ def _recommend_qc_pathway(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.2.0 (Bidirectional LSD-CEGAR + Joint MILP + Clean 3-Stage Numbering Gate)")
+    ap = argparse.ArgumentParser(description="NP NMR Suite CLI v1.3.0 (Bidirectional LSD-CEGAR + Joint MILP + Clean 3-Stage Gate + spec_v2 QC Integration)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_doc = sub.add_parser("doctor", help="Check Python, SciPy/HiGHS, RDKit, fonts, uv, and PyMOL environment health")
     p_doc.add_argument("--check-pymol", action="store_true", help="Actively test PyMOL wheel availability")

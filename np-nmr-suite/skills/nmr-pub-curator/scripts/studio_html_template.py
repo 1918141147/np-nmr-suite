@@ -1,4 +1,4 @@
-"""Offline Interactive 3D NOESY Studio HTML Generator (`np-nmr-pub-kit` v1.2.0).
+"""Offline Interactive 3D NOESY Studio HTML Generator (`np-nmr-pub-kit` v1.3.0).
 
 Supports TWO modes from one shared, zero-dependency, 100% offline engine:
   1. Compound-bound mode (`standalone=False`): preloaded with a compound's 3D conformer,

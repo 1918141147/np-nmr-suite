@@ -67,12 +67,12 @@ def _make_alkene_spec(smiles: str, dh_1: str, dh_2: str, name: str = "test-alken
 
 
 def test_version_alignment() -> None:
-    assert cli.CLI_VERSION == "1.2.0", f"Unexpected CLI_VERSION: {cli.CLI_VERSION}"
+    assert cli.CLI_VERSION == "1.3.0", f"Unexpected CLI_VERSION: {cli.CLI_VERSION}"
     sys.path.insert(0, str(BRIDGE_SCRIPTS))
     import nmr_bridge  # noqa: E402
 
     assert nmr_bridge.BRIDGE_VERSION == "1.8.0", f"Unexpected BRIDGE_VERSION: {nmr_bridge.BRIDGE_VERSION}"
-    print("[PASS] test_version_alignment (CLI=1.2.0, Bridge=1.8.0)")
+    print("[PASS] test_version_alignment (CLI=1.3.0, Bridge=1.8.0)")
 
 
 def test_j_parser_parity() -> None:

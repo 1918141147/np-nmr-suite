@@ -13,7 +13,7 @@ description: >-
   skill `nmr-pub-curator`.
 ---
 
-# Local Dual-Engine NMR Bridge (`v1.2.0` — Zero-Python `uv run` Edition)
+# Local Dual-Engine NMR Bridge (`v1.3.0` — Zero-Python `uv run` Edition)
 
 Let `<skill_dir>` denote the directory containing this `SKILL.md`.
 - Entry script: `<skill_dir>/scripts/nmr_bridge.py` (PEP 0723 self-contained; run with **`uv run`** — no system Python or manual `pip install` needed!).

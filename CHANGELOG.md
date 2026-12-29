@@ -1,6 +1,26 @@
 # Changelog
 
-All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`, `1.1/`, `1.1.1/`, `1.1.2/`, `1.1.4/`) and tagged on GitHub Releases.
+All notable public releases of **NP NMR Suite** are documented here. Each release is preserved as an immutable versioned snapshot folder (e.g., `1.0/`, `1.1/`, `1.1.1/`, `1.1.2/`, `1.1.4/`, `1.3.0/`) and tagged on GitHub Releases.
+
+## [v1.3.0] — 2026-12-29 (Clean 3-Stage Structure & Numbering Gate, Bidirectional `spec_v2` QC Integration, 5-Branch Stereochemistry Advisor & Dual-Audit Hardening)
+
+### New Features & Enhancements
+- **Clean 3-Stage Structure & Numbering Gate (`draft-2d` → `lock-numbering` → `run-all`)**:
+  - `draft-2d` now defaults to a **clean UNNUMBERED** `<id>_2D_Draft.cdxml/.png` (zero loose textboxes), eliminating floating labels after ChemDraw `Clean Up Structure` or partial redraws.
+  - Added mandatory `lock-numbering` gate (reused identically by `run-all --user-cdxml`): **Mode A** locks unnumbered user coordinates (`0.000 pt` drift) and stamps outward-bisector carbon numbers onto `<id>_2D_Numbered.cdxml/.png`; **Mode B** enforces 5 hard rules (single structure, skeletal `Structure-Diff`, zero floating labels, zero duplicates/overcrowded carbons, 100% carbon coverage) + `[Stereo-Diff]` wedge-flip verification before atomically cascading renames across all string/list NMR correlation fields, slash positions, `ring_labels`, and `qc_results` descriptors into a validated versioned `*_spec_v2.json`.
+- **Backward-Compatible Bidirectional `spec_v2` Quantum-Chemistry Contract (`schema_v1.json`, `references/spec_qc_contract.md`)**:
+  - Adds optional `spec_schema_version: "2.0"`, `lifecycle`, and `qc_results` (`dp4`, `ecd`, `dft_3d_conformer`) while remaining 100% backward-compatible with legacy `v1.0` `spec.json` files.
+  - `build_3d_mol` automatically discovers `qc_results.dft_3d_conformer.mol_path` (strictly preserving crystallographic `.cif` priority), keeps formal molecular charge, selects chirality-aware/NOESY-optimal automorphisms, and upgrades PyMOL 3D NOESY overlays from MMFF94s to DFT-optimized lowest-energy conformers.
+  - `cmd_build_word` generates pure-black (`#000000`) DP4+ and ECD manuscript prose plus a dedicated `Supporting Information — Quantum-Chemical Calculations` section with native Word `SEQ TableS`/`FigureS` auto-numbering (`w:updateFields=true`), OOXML-ordered 3-line tables (`tblBorders`/`tblGrid`), mirror-enantiomer cosine labeling (`"0.923 (mirror)"`), and tall portrait figure height clamping (`≤ 4.6 in`).
+- **5-Branch Smart Stereochemistry Pathway Advisor (`_recommend_qc_pathway`)**:
+  - `run-all` lifecycle handoff cards now inspect stereocenter count, ring rigidity, NOESY spatial-connectivity coverage, UV-active chromophores (excluding UV-transparent `-C#N`/`S=O`/`P=O`), and X-ray availability to route cleanly between: (1) X-ray available, (2) achiral, (3) mandatory DP4+ (`≥2` centers with any unassigned center), (4) rigid NOESY-locked direct ECD (skipping unnecessary DP4+) or chromophore-free Mosher/VCD advice, and (5) flexible macrocycle / uncovered center A/B choice.
+- **Layer-6 Stereochemical & Strain Verifier Parity + CPU Concurrency Hard-Clamp**:
+  - Fixed Wiseman–Bredt anti-Bredt evaluation inside macrocycle-fused cages (`bredt_min_s`) and unified J-coupling parser across JNP/JMC styles (handling composite multiplets, `overlapped`, locant notes, `3J`/`4J`, and suppressing `2H` integration false positives).
+  - Hard-clamped `OMP`/`OPENBLAS`/`MKL`/`NUMEXPR_NUM_THREADS <= 4` in both `nmr_pub_cli.py` and `nmr_bridge.py` to protect laptops from full-core thermal/power spikes even if parent shells export higher values.
+
+### Bug Fixes (Dual-Audit Closure)
+- Fixed a latent RDKit bug in `sync_spec_labels_from_cdxml` where calling `AssignStereochemistry` before clearing `AtomMapNum` perturbed CIP priority on symmetric ring centers (now clears map numbers first and uses IUPAC-2013 `FindMolChiralCenters(..., useLegacyImplementation=False)`).
+- Hardened `_validate_spec_v2_contract` against `None`/out-of-range values and non-100% probability sums in `all_isomers_prob_pct`, added strict null-safe dict handling (`or {}`), fixed `[xx.xx]` placeholder highlighting and future-tense ECD prose deduplication, and aligned `_append_si_spectra_to_word` `safe_id` & `w:instrText` SEQ counting.
 
 ## [v1.1.4] — 2026-12-28 (Native ChemDraw COM 1200-dpi Export, `sync-labels` Numbering Writeback, Classic Black/Crimson JACS Preset & Handoff Cards)
 

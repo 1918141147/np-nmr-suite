@@ -1,4 +1,4 @@
-# NP NMR Suite（`v1.2.0`）— 天然产物 NMR 零配置科研套件
+# NP NMR Suite（`v1.3.0`）— 天然产物 NMR 零配置科研套件
 
 <p align="center">
   <strong>免系统 Python · 跨电脑开箱即用 · 1D/2D 核磁双引擎解谱 + 双向 LSD-CEGAR 全局认证 + SI 1D/2D 自动出图 + 联合 MILP 最少交叉发表级 9 件套</strong>
@@ -43,13 +43,13 @@
      - **¹³C**：原始 Bruker `fid` 自动施加 `Metabonomics` 定相；多重峰感知的 `±3.0 ppm` 碳谱溶剂中心定位 + 3 参数精确 `Ref.Shift` 定标与后置复核（攻克大偏移未定标谱图且不受质子溶剂单峰杂质干扰）；空 `BC.algorithm` 防护与后置 `Whittaker` 基线核验（彻底消除重处理 `.mnova` 导致的 U 型碗状基线）；稀样 GSD 灵敏度挽救 + `≥4.0σ` 实矩阵极值救援（捕获被高倍杂质压制的真实碳峰，严禁编造 `<4σ` 噪声）；支持 `¹³C–¹⁹F`/`¹³C–³¹P` 裂分双峰双线认领（`≥0.06 ppm`）、按 `spec` 碳上限防羰基及 HMBC 截断、零误删保底护栏，以及单根溶剂中心峰标注（`77.2 CDCl3`、`39.5 DMSO`、`49.0 MeOD`）；
      - **智能定标、2D 轴联动与净化**：原谱已手动定标溶剂/TMS 则免重定标且不重复叠加双溶剂标签；1D 触发定标后自动联动平移未定标的 2D `F1`/`F2` 轴，确保 2D 交叉峰与外挂 1D 投影 100% 对齐；相敏 2D（HSQC/NOESY/ROESY/TOCSY）缺基线自动施加 `Whittaker` 消 `t1` 竖纹，绝对值 COSY/HMBC 严禁做多项式基线；原始 Bruker HSQC 自动 `Regions2D` 调相；自动规整异常粗大/挤压的 2D 等高线（`lineWidth 0.65 / scaling 1.38`）、HSQC F1 自动紧框至质子化碳区间；一次性输出新版 `*_NMR_v1.mnova` + 纯 1D `*_NMR_v1.txt` + 全部 1D/2D 的 **300 dpi 去白边 PNG**，并在控制台实时汇报 `¹³C` 覆盖率自检结果。
      - **MestReNova 用户小提示**：导出 `NMR/` 谱包前请先**关闭桌面版 MestReNova 窗口**以免独占冲突；若本机未装 Mnova 或正开着窗口，`run-all` 会自动优雅跳过 `NMR/`，绝不影响前面全套发文图/表/Word 导出。
-3. **双向 LSD-CEGAR 全局认证 + `v1.2.0` 3 阶段防错编号门禁 + 联合 MILP 最少交叉绘图（`nmr-pub-curator v1.2.0`）**：
+3. **双向 LSD-CEGAR 全局认证 + 3 阶段防错编号门禁 + `spec_v2` 量子化学（DP4+/ECD）双向闭环（`nmr-pub-curator v1.3.0`）**：
    - 接收全量 `rows[*].hmbc_all`，由 SciPy HiGHS 混合整数线性规划联合优化“100% 锁定骨架与反例异构体 + 零交叉 Bézier 弧线 + SAT 箭尖避障 + 碳号贴边 + 形式电荷/反向楔形键 + 显式 H/`NH₂` 下标起飞”，默认采用经典期刊配色（**黑加粗 COSY `#000000` + 绯红 HMBC `#CC1E25`**）；Windows 下优先经 ChemDraw COM 静默导出 **1200 dpi 原生抗锯齿 PNG**（无 ChemDraw 或 macOS/Linux 自动走等比缩放纯 Python 渲染器）。
    - **可选启用双向 LSD-CEGAR（`--cegar auto`）**：按下方指引配置官方 **LSD 3.5.3** 后，自动验证精简 HMBC 箭头集与全表同分异构体严格等价，并把贫氢盲区骨架键写入 Word 复查附录；**未安装 LSD 时零报错平滑回退 Local Joint MILP，所有功能照常运行**。
    - **全新 3 阶段防错画法与编号锁定门禁（根治 `Clean Up` 飘字与半删残缺号）**：
      - **Stage 1（`draft-2d`）**：默认输出**纯无编号** `<id>_2D_Draft.cdxml` + `.png`（0 文本框），可随意 `Clean Up`、删一半重画或替换为自己的 ChemDraw 母版；
      - **Stage 2（`lock-numbering`）**：2 选 1 锁编号——交回**无编号图**自动 `0.000 pt` 锁画法并贴齐碳号出 `2D_Numbered.cdxml/.png`（方案 A）；**手动打碳号**须通过 5 重硬拦截（单分子画布、骨架 `Structure-Diff`、0 飘字、0 重号、100% 全碳覆盖，兼容 `C-1`/`C1`）才安全另存 `*_spec_v2.json`（方案 B）；
-     - **Stage 3（`run-all`）**：锁定画法与编号后一键出全套 9 件套，自动从纯结构剥离临时编号框、Kabsch 同步 3D NOESY 视角，并在结尾打印 `[NEXT-STEP HANDOFF]` 卡片无缝衔接下游 DP4+/ECD 超算计算。
+     - **Stage 3（`run-all`）**：锁定画法与编号后一键出全套 9 件套，自动从纯结构剥离临时编号框、Kabsch 同步 3D NOESY 视角（挂载 `spec_v2` `qc_results` 后自动升级使用 DFT 最低能构象并做手性感知对齐，同步在 Word 中写入纯黑字 DP4+/ECD 结论段与原生 `SEQ TableS`/`FigureS` 连续编号 SI 章节），并在结尾按 **5 分支智能立体化学选路** 打印 `[NEXT-STEP HANDOFF]` 卡片（自动区分已有单晶、非手性、强制 DP4+、刚性环系 NOESY 锁定直奔 ECD 或无发色团提示 Mosher/VCD，以及柔性大环 A/B 二选一）。
    - **一键交付 9 件套**：全手性纯结构 ACS 1996 `.cdxml/.png` + 最少交叉 COSY/HMBC `.cdxml` + 600 dpi 3D NOESY 合图 `.png/.pdf` + 原生可编辑 `.pptx` + 离线浏览器交互工作台 `3D_NOESY_Studio.html` + 100% 同源 Excel 审计表 + 纯黑字体（缺失项黄底黑字高亮）期刊版 Word `.docx` 初稿 + **`NMR/` 完整 SI 1D/2D 谱包**；另配 **已知化合物精简模式**（JNP 灰底三线多化合物对比表 + 纯结构 `.cdxml`）。
 4. **防弱模型假图双保险（`inspect-smiles` + 5 层 RDKit `validate` 铁壁门禁）**：
    - **`inspect-smiles`** 支持直接从 `--smiles` / `--cdxml` / `--mol` 提取精确手性 `Mapped SMILES`（`:1..:N`）与可读重原子化学环境/邻居表，彻底杜绝 AI 凭肉眼数 SMILES 字符导致碳号串位。
@@ -62,7 +62,7 @@
 > **老用户升级极速提示**：覆盖安装时脚本会自动备份旧版、保留已有的 `tools/lsd/` 与 `uv`/PyMOL 缓存，**无需重装 Python/PyMOL，约 10 秒即可升级完成**；DSH Next / Codex / Claude Code / Cursor 老用户直接覆盖拷贝两个技能目录后重启即可。
 
 ### Windows 用户（Antigravity 推荐）
-1. 在 [Releases](https://github.com/1918141147/np-nmr-suite/releases/latest) 下载最新压缩包（同事全包版为 **`np-nmr-suite-v1.2.0-all-in-one.zip`**）并**完整解压**（勿在压缩软件预览窗直接运行）。
+1. 在 [Releases](https://github.com/1918141147/np-nmr-suite/releases/latest) 下载最新压缩包（纯 MIT 开源版 `np-nmr-suite-v1.3.0.zip`，或同事全包版 **`np-nmr-suite-v1.3.0-all-in-one.zip`**）并**完整解压**（勿在压缩软件预览窗直接运行）。
 2. 双击运行 **`一键安装插件.bat`**（自动装入 `%USERPROFILE%\.gemini\config\plugins\np-nmr-suite`，覆盖升级时自动保留已有的 `tools/lsd/`，自动检查/安装 `uv`、可选清华 PyPI 镜像预热、连跑双 `doctor` 体检 + 薄荷醇 MILP 自检 + PyMOL 600 dpi 预热，并自动探测 MestReNova）。
 3. 重启一次 Antigravity 即可直接对话触发。
 
@@ -177,12 +177,13 @@ np-nmr-suite/
 ├── CHANGELOG.md                 # 公开版本更新记录
 ├── docs/images/                 # 青蒿素 / 薄荷醇公开实机展示图
 ├── 一键安装插件.bat / install_*  # 跨平台一键安装脚本（升级自动保留 tools/lsd/）
-├── np-nmr-suite/                # 最新版自包含插件本体（v1.2.0，含 bridge v1.8.0）
+├── np-nmr-suite/                # 最新版自包含插件本体（v1.3.0，含 bridge v1.8.0）
 ├── 1.0/                         # v1.0.0 冻结归档目录
 ├── 1.1/                         # v1.1.0 冻结归档目录
 ├── 1.1.1/                       # v1.1.1 冻结归档目录
 ├── 1.1.2/                       # v1.1.2 冻结归档目录
-└── 1.1.4/                       # v1.1.4 冻结归档目录
+├── 1.1.4/                       # v1.1.4 冻结归档目录
+└── 1.3.0/                       # v1.3.0 冻结归档目录
 ```
 
 ---
